@@ -16,8 +16,8 @@ switch("threads", "on")
 # nimsuggest evaluates config.nims on every keystroke; guard shell calls so
 # the language server doesn't hang on `gorge("pkg-config ...")`.
 #
-when defined(features.nimdrake.arrow):
-  switch("passL", gorge("pkg-config --libs arrow-glib arrow-dataset-glib parquet-glib"))
+# Arrow GLib (features.nimdrake.arrow) needs nothing here: narrow >= 0.1.0
+# finds it with pkg-config, checks the version and adds the link flags itself.
 #
 # Lookup order (skipped entirely during futhark binding generation — it only
 # parses headers, no linking):

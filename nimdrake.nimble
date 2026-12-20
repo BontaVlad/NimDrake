@@ -19,12 +19,13 @@ requires "nim >= 2.0.0", "nint128", "decimal >= 0.0.2",
 # Optional features
 # Activate with: nimble install --parser:declarative --features:arrow
 # Code gates on `when defined(features.nimdrake.arrow)`.
-# narrow wraps the Apache Arrow GLib C API; it requires the system libraries
-# (arrow-glib, parquet-glib, arrow-dataset-glib) to be installed and linked
-# via pkg-config. See https://github.com/BontaVlad/narrow for details.
+# narrow wraps the Apache Arrow GLib C API. It needs the system libraries
+# arrow-glib, arrow-dataset-glib and parquet-glib (Arrow GLib 24 or newer),
+# found through pkg-config; narrow adds the compiler and linker flags itself.
+# See https://github.com/BontaVlad/narrow for details.
 
 feature "arrow":
-  requires "narrow >= 0.0.1"
+  requires "narrow >= 0.1.0"
 
 feature "tensor":
   requires "arraymancer"

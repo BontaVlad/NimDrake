@@ -148,6 +148,37 @@ benchmark target="" output="":
     done
     echo "Benchmark results: $out"
 
+# narrow checkout mounted into the Docker tests (empty: narrow from Nimble).
+narrow_dir := justfile_directory() / ".." / "narrow"
+
+# DuckDB:Arrow GLib pairs for docker-matrix, covering both ends of the
+# supported ranges (DuckDB 1.5-2.0, Arrow GLib 24-26).
+docker_pairs := "1.5.4:24.0.0 2.0.1:26.0.1"
+
+# Sources are mounted read-only; nothing is installed on the host. Pass an
+# empty arrow ("") to skip the Arrow tests. Extra args go to `just test`.
+#   just docker-test 1.5.4 24.0.0 8
+# Run the suites in a clean Ubuntu container with pinned DuckDB and Arrow GLib.
+docker-test duckdb="2.0.1" arrow="26.0.1" *args="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag="nimdrake-test:duckdb-{{duckdb}}-arrow-{{ if arrow == "" { "none" } else { arrow } }}"
+    docker build -q -t "$tag" --build-arg DUCKDB_VERSION={{duckdb}} --build-arg ARROW_VERSION={{arrow}} docker
+    mounts=(-v "{{justfile_directory()}}:/src/NimDrake:ro")
+    [[ -n "{{narrow_dir}}" && -f "{{narrow_dir}}/narrow.nimble" ]] && mounts+=(-v "{{narrow_dir}}:/src/narrow:ro")
+    docker run --rm --cap-add=SYS_PTRACE "${mounts[@]}" "$tag" {{args}}
+
+# docker-test for every pair in docker_pairs.
+docker-matrix *args="":
+    #!/usr/bin/env bash
+    set -uo pipefail
+    failed=()
+    for pair in {{docker_pairs}}; do
+        just docker-test "${pair%%:*}" "${pair#*:}" {{args}} || failed+=("$pair")
+    done
+    if (( ${#failed[@]} )); then echo "FAILED (duckdb:arrow): ${failed[*]}" >&2; exit 1; fi
+    echo "all passed (duckdb:arrow): {{docker_pairs}}"
+
 # Run the optional Narrow/Arrow benchmark with the Arrow feature enabled.
 benchmark-arrow target="benchmarks/bench_arrow.nim" output="":
     #!/usr/bin/env bash
