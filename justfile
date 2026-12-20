@@ -1,6 +1,17 @@
 # ASan and leak detection on/off (overridable with `just --set asan 0 --set leaks false test`).
 asan := "1"
 leaks := "1"
+# Test build knobs (Nim 2.4), e.g. `just --set mm yrc test`, `just --set mode release test`.
+#   mm:   orc | arc | yrc (thread-safe ORC, new in 2.4) | atomicArc
+#   mode: debug (ASan + -d:useMalloc) | release (Nim's own allocator, no ASan:
+#         the configuration users ship, and the only one that exercises
+#         DuckDB-thread allocations through Nim's allocator)
+#   ic:   on | off (--ic:on incremental compilation; full suite rebuild with no
+#         changes ~10s vs ~70s, cold build also faster. `--set ic off` if an
+#         IC bug is suspected.)
+mm := "orc"
+mode := "debug"
+ic := "on"
 bench_root := "benchmarks"
 bench_out := "nimcache/benchmarks"
 profile_out := "profiles"
@@ -27,7 +38,8 @@ test cores="1" features="" durations="":
         exit 2
     fi
 
-    OUT="nimcache/tests"; mkdir -p "$OUT"
+    # One output tree per mm/mode so configurations never share binaries or caches.
+    OUT="nimcache/tests/{{mm}}-{{mode}}"; mkdir -p "$OUT"
     rm -f "$OUT"/*.duration "$OUT/durations.sorted"
     FLAG=""
     if [[ "{{features}}" == "arrow" ]]; then
@@ -47,18 +59,25 @@ test cores="1" features="" durations="":
 
     run() {
         local f="$1" n; n="$(basename "$f" .nim)"; mkdir -p "$OUT/$n"
-        local SAN=""
-        if [[ "{{asan}}" == "1" || "{{asan}}" == "true" ]]; then
-            SAN="--passC:-fsanitize=address --passL:-fsanitize=address"
+        local SAN="" BUILD
+        if [[ "{{mode}}" == "release" ]]; then
+            BUILD="-d:release --opt:speed"
+        else
+            BUILD="-d:debug -d:nimDebugDlOpen --opt:none --debuginfo:on --debugger:native"
+            BUILD="$BUILD -d:useMalloc -d:noSignalHandler --passC:-O0 --passC:-g3"
+            if [[ "{{asan}}" == "1" || "{{asan}}" == "true" ]]; then
+                SAN="--passC:-fsanitize=address --passL:-fsanitize=address"
+            fi
         fi
         local start end
         start=$(date +%s.%N)
+        # --warning:ImplicitCyclicImport: Nim 2.4 deprecates import cycles that
+        # are not annotated with {.cyclic.}.
         ASAN_OPTIONS="$ASAN" LSAN_OPTIONS="$LSAN" \
-            nim c -r --verbosity:0 --hints:off --mm:orc --excessiveStackTrace:on \
-            -d:debug -d:nimDebugDlOpen --opt:none --debuginfo:on --debugger:native \
-            -d:useMalloc -d:noSignalHandler $FLAG \
-            --passC:-O0 --passC:-g3 \
-            $SAN \
+            nim c -r --verbosity:0 --hints:off --mm:{{mm}} --ic:{{ic}} \
+            --warning:ImplicitCyclicImport:on --excessiveStackTrace:on \
+            $BUILD $FLAG $SAN \
+            --nimcache:"$OUT/$n/cache" \
             -o:"$OUT/$n/$n$EXEEXT" "$f"
         end=$(date +%s.%N)
         awk -v s="$start" -v e="$end" -v n="$n" 'BEGIN{printf "%.3f\t%s\n", e-s, n}' > "$OUT/$n.duration"

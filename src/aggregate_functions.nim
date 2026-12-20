@@ -222,9 +222,12 @@ proc unwrapVectorKt(n: NimNode, label: string): NimNode =
 
 proc genCdeclProc(name: NimNode, retTy: NimNode, params: openArray[NimNode],
                   body: NimNode): NimNode =
+  ## Every DuckDB-facing aggregate callback is built here, so this is where
+  ## DuckDB worker threads get registered (see registerForeignThread).
   var allParams = @[retTy]
   for p in params: allParams.add(p)
-  newProc(name = name, params = allParams, body = body,
+  newProc(name = name, params = allParams,
+          body = newStmtList(newCall(bindSym"registerForeignThread"), body),
           pragmas = nnkPragma.newTree(ident"cdecl"))
 
 proc wrapErr(body: NimNode, info: NimNode): NimNode =
@@ -247,6 +250,9 @@ proc genStateInit(gi: NimNode, stateNode, initProc: NimNode): NimNode =
   let s = ident"s"
   let body = newStmtList(
     newLetStmt(s, nnkCast.newTree(nnkPtrTy.newTree(stateNode), stateA)),
+    # DuckDB's state slot is uninitialized memory. Zero it first: assigning
+    # over it would run the destructor on whatever garbage is there.
+    newCall(bindSym"zeroMem", s, newCall(bindSym"sizeof", stateNode)),
     nnkAsgn.newTree(nnkDerefExpr.newTree(s),
       newCall(bindSym"default", newCall(bindSym"typeof",
         nnkDerefExpr.newTree(s)))),

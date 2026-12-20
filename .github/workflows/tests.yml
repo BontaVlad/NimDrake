@@ -77,6 +77,13 @@ jobs:
         if: runner.os != 'Windows'
         run: just test 4 --durations=all
 
+      # Release builds use Nim's own allocator (debug uses -d:useMalloc for
+      # ASan), the only configuration where DuckDB worker threads allocate
+      # through it. Catches callbacks that skip registerForeignThread.
+      - name: Test (release)
+        if: runner.os != 'Windows'
+        run: just --set mode release test 4 --durations=all
+
       - name: Diagnose (Windows)
         if: runner.os == 'Windows'
         shell: msys2 {0}
@@ -108,3 +115,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: msys2 {0}
         run: just --set asan 0 --set leaks false test 4 --durations=all
+
+      - name: Test (release, Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: just --set mode release test 4 --durations=all

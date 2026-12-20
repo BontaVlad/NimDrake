@@ -676,14 +676,25 @@ template rawStringView(s: ptr duckdb_string_t): (pointer, int) =
     let sptr = cast[ptr struct_duckdb_string_t_value_t](s)
     (cast[pointer](sptr.pointer.ptr_field), int(sptr.pointer.length))
 
+template copyIntoString(dst: var string, src: pointer, ln: int) =
+  ## Fills `dst` with `ln` bytes from `src`. Uses Nim 2.4's raw string write API
+  ## (`beginStore`/`endStore`) when available: it is the supported way to write
+  ## into a string under `--strings:sso`, where `addr s[0]` is deprecated.
+  when declared(beginStore):
+    let buf = beginStore(dst, ln)
+    copyMem(buf, src, ln)
+    endStore(dst)
+  else:
+    dst = newString(ln)
+    copyMem(addr dst[0], src, ln)
+
 proc decodeDuckString*(s: ptr duckdb_string_t): string {.inline.} =
   ## Decodes a DuckDB string slot, handling inline and external storage, into a
   ## Nim `string` (copies the bytes).
   let (src, ln) = rawStringView(s)
   if ln <= 0:
     return ""
-  result = newString(ln)
-  copyMem(addr result[0], src, ln)
+  copyIntoString(result, src, ln)
 
 proc decodeDuckBlob*(s: ptr duckdb_string_t): seq[byte] {.inline.} =
   ## Decodes a DuckDB blob slot into a Nim `seq[byte]` (copies the bytes).
@@ -721,8 +732,7 @@ proc toString*(r: DuckStringRef): string =
   ## Copies the referenced buffer into a Nim `string` (does allocate).
   if r.length <= 0:
     return ""
-  result = newString(r.length)
-  copyMem(addr result[0], r.data, r.length)
+  copyIntoString(result, r.data, r.length)
 
 proc toBytes*(r: DuckStringRef): seq[byte] =
   ## Copies the referenced buffer into a Nim `seq[byte]` (does allocate).

@@ -111,8 +111,38 @@ proc addResultColumn*(info: BindInfo, name: string, tp: DuckType) =
 
 proc setBindData*(info: BindInfo, data: pointer, destroy: duckdb_delete_callback_t) =
   ## Attaches caller-owned `data` to the function; DuckDB calls `destroy` when
-  ## the function is no longer needed.
+  ## the function is no longer needed. `destroy` may run on a DuckDB worker
+  ## thread, so it must call `registerForeignThread()` before touching Nim
+  ## memory; prefer the `ref` overload, which does this for you.
   duckdb_bind_set_bind_data(info.handle, data, destroy)
+
+proc releaseRef[T: ref](p: pointer) {.cdecl.} =
+  ## DuckDB entry point: drops the reference moved in by the `ref` overloads of
+  ## `setBindData` / `setInitData`.
+  registerForeignThread()
+  `=destroy`(cast[T](p))
+
+proc releaseBox[T](p: pointer) {.cdecl.} =
+  ## DuckDB entry point: destroys and frees a box made by `boxShared`.
+  registerForeignThread()
+  let box = cast[ptr T](p)
+  `=destroy`(box[])
+  deallocShared(box)
+
+proc boxShared[T](data: sink T): ptr T =
+  result = cast[ptr T](allocShared0(sizeof(T)))
+  result[] = move(data)
+
+proc setBindData*[T: ref](info: BindInfo, data: sink T) =
+  ## Moves `data` into DuckDB's bind data; it is released when DuckDB drops it.
+  duckdb_bind_set_bind_data(info.handle, cast[pointer](data), releaseRef[T])
+  wasMoved(data)
+
+proc setBindData*[T: object](info: BindInfo, data: sink T) =
+  ## Moves `data` into a shared-heap box owned by DuckDB (no ref, so no ORC
+  ## cycle bookkeeping on DuckDB threads). Read it back with
+  ## `cast[ptr T](getBindData())`.
+  duckdb_bind_set_bind_data(info.handle, boxShared(data), releaseBox[T])
 
 proc setCardinality*(info: BindInfo, cardinality: int, isExact: bool) =
   ## Hints the planner about the result row count; `isExact` marks it precise.
@@ -131,8 +161,20 @@ proc getBindData*(info: InitInfo): pointer =
   duckdb_init_get_bind_data(info.handle)
 
 proc setInitData*(info: InitInfo, data: pointer, destroy: duckdb_delete_callback_t) =
-  ## Attaches per-execution state `data`; freed via `destroy` at the end.
+  ## Attaches per-execution state `data`; freed via `destroy` at the end. See
+  ## the pointer overload of `setBindData` about `destroy`; prefer the `ref`
+  ## overload.
   duckdb_init_set_init_data(info.handle, data, destroy)
+
+proc setInitData*[T: ref](info: InitInfo, data: sink T) =
+  ## Moves `data` into DuckDB's init data; it is released when DuckDB drops it.
+  duckdb_init_set_init_data(info.handle, cast[pointer](data), releaseRef[T])
+  wasMoved(data)
+
+proc setInitData*[T: object](info: InitInfo, data: sink T) =
+  ## Moves `data` into a shared-heap box owned by DuckDB (see the object
+  ## overload of `setBindData`). Read it back with `cast[ptr T](getInitData())`.
+  duckdb_init_set_init_data(info.handle, boxShared(data), releaseBox[T])
 
 proc columnCount*(info: InitInfo): int =
   ## Number of columns the query actually requested (projection pushdown).
@@ -172,28 +214,38 @@ proc setError*(info: FunctionInfo, msg: string) =
 
 # ---------------------------------------------------------------------------
 # Internal callback wrappers
+#
+# These trampolines (plus `releaseRef`) are the only places DuckDB enters a
+# table function, so they are where DuckDB's worker threads get registered
+# with Nim's allocator. Everything built on `newTableFunction` (table_scan,
+# narrow_table_scan, registerTableFunction) goes through them.
 # ---------------------------------------------------------------------------
 
 proc destroyExtraInfo(p: pointer) {.cdecl.} =
+  registerForeignThread()
   if p != nil:
     GC_unref(cast[ref RootObj](p))
 
 proc tableBind(info: duckdb_bind_info) {.cdecl.} =
+  registerForeignThread()
   let tf = cast[ptr TableFunctionBase](duckdb_bind_get_extra_info(info))
   if tf[].bindProc != nil:
     tf[].bindProc(BindInfo(handle: info))
 
 proc tableInit(info: duckdb_init_info) {.cdecl.} =
+  registerForeignThread()
   let tf = cast[ptr TableFunctionBase](duckdb_init_get_extra_info(info))
   if tf[].initProc != nil:
     tf[].initProc(InitInfo(handle: info))
 
 proc tableLocalInit(info: duckdb_init_info) {.cdecl.} =
+  registerForeignThread()
   let tf = cast[ptr TableFunctionBase](duckdb_init_get_extra_info(info))
   if tf[].initLocalProc != nil:
     tf[].initLocalProc(InitInfo(handle: info))
 
 proc tableMain(info: duckdb_function_info, chunk: duckdb_data_chunk) {.cdecl.} =
+  registerForeignThread()
   let tf = cast[ptr TableFunctionBase](duckdb_function_get_extra_info(info))
   if tf[].mainProc != nil:
     tf[].mainProc(FunctionInfo(handle: info), chunk)
@@ -417,8 +469,10 @@ macro registerTableFunction*(con: typed, iterSym: typed,
     bindProcName = genSym(nskProc, "bindProc")
     initProcName = genSym(nskProc, "initProc")
     mainProcName = genSym(nskProc, "mainProc")
-    destroyBindName = genSym(nskProc, "destroyBind")
-    destroyInitName = genSym(nskProc, "destroyInit")
+    # One symbol per generated proc: a shared param sym gets a single type.
+    bindInfoArg = genSym(nskParam, "info")
+    initInfoArg = genSym(nskParam, "info")
+    mainInfoArg = genSym(nskParam, "info")
     tfName = genSym(nskLet, "tf_")
 
   result = newStmtList()
@@ -437,18 +491,9 @@ macro registerTableFunction*(con: typed, iterSym: typed,
         newEmptyNode(),
         nnkRecList.newTree(bindFields))))))
 
-  # --- destroyBind ---
-  result.add(newProc(
-    name = destroyBindName,
-    params = [newEmptyNode(),
-      newIdentDefs(ident"p", bindSym"pointer")],
-    body = newStmtList(
-      newCall(bindSym"=destroy",
-        nnkCast.newTree(bindDataName, ident"p"))),
-    pragmas = nnkPragma.newTree(ident"cdecl")))
-
   # --- Bind proc ---
-  var bindBody = newStmtList()
+  var bindBody = newStmtList(
+    newLetStmt(ident"info", newDotExpr(bindInfoArg, ident"handle")))
   bindBody.add(newVarStmt(ident"data",
     nnkCall.newTree(newDotExpr(bindDataName, ident"new"))))
 
@@ -508,18 +553,14 @@ macro registerTableFunction*(con: typed, iterSym: typed,
       nnkCall.newTree(ident"idx_t", cardinalityExpr),
       if cardinalityExact: ident"true" else: ident"false"))
 
-  bindBody.add(newCall(bindSym"duckdb_bind_set_bind_data",
-    ident"info",
-    nnkCast.newTree(bindSym"pointer", ident"data"),
-    destroyBindName))
-  # Transfer the sole owning reference to DuckDB; the moved-from local must
-  # not release the bind data after the callback takes ownership.
-  bindBody.add(newCall(bindSym"wasMoved", ident"data"))
+  # Transfer the sole owning reference to DuckDB.
+  bindBody.add(newCall(bindSym"setBindData", bindInfoArg,
+    newCall(bindSym"move", ident"data")))
 
   result.add(newProc(
     name = bindProcName,
     params = [newEmptyNode(),
-      newIdentDefs(ident"info", bindSym"duckdb_bind_info")],
+      newIdentDefs(bindInfoArg, bindSym"BindInfo")],
     body = bindBody,
     pragmas = nnkPragma.newTree(ident"cdecl")))
 
@@ -540,18 +581,9 @@ macro registerTableFunction*(con: typed, iterSym: typed,
            newIdentDefs(ident"projectionPositions",
              nnkBracketExpr.newTree(ident"seq", ident"int"))))))))
 
-  # --- destroyInit ---
-  result.add(newProc(
-    name = destroyInitName,
-    params = [newEmptyNode(),
-      newIdentDefs(ident"p", bindSym"pointer")],
-    body = newStmtList(
-      newCall(bindSym"=destroy",
-        nnkCast.newTree(initDataName, ident"p"))),
-    pragmas = nnkPragma.newTree(ident"cdecl")))
-
   # --- Init proc ---
-  var initBody = newStmtList()
+  var initBody = newStmtList(
+    newLetStmt(ident"info", newDotExpr(initInfoArg, ident"handle")))
 
   initBody.add(newLetStmt(
     nnkPragmaExpr.newTree(
@@ -616,16 +648,13 @@ macro registerTableFunction*(con: typed, iterSym: typed,
        nnkExprColonExpr.newTree(ident"iter", wrapperSym),
        nnkExprColonExpr.newTree(ident"projectionPositions", ident"positions"))))
 
-  initBody.add(newCall(bindSym"duckdb_init_set_init_data",
-    ident"info",
-    nnkCast.newTree(bindSym"pointer", ident"data"),
-    destroyInitName))
-  initBody.add(newCall(bindSym"wasMoved", ident"data"))
+  initBody.add(newCall(bindSym"setInitData", initInfoArg,
+    newCall(bindSym"move", ident"data")))
 
   result.add(newProc(
     name = initProcName,
     params = [newEmptyNode(),
-      newIdentDefs(ident"info", bindSym"duckdb_init_info")],
+      newIdentDefs(initInfoArg, bindSym"InitInfo")],
     body = initBody,
     pragmas = nnkPragma.newTree(ident"cdecl")))
 
@@ -634,7 +663,8 @@ macro registerTableFunction*(con: typed, iterSym: typed,
   let itSym = genSym(nskVar, "it")
   let countSym = genSym(nskVar, "count")
 
-  var mainBody = newStmtList()
+  var mainBody = newStmtList(
+    newLetStmt(ident"info", newDotExpr(mainInfoArg, ident"handle")))
 
   # The InitData ref contains the closure iterator, so ORC treats it as cyclic.
   # Borrow the ref on DuckDB threads; an owning local can register its rootIdx
@@ -783,7 +813,7 @@ macro registerTableFunction*(con: typed, iterSym: typed,
   result.add(newProc(
     name = mainProcName,
     params = [newEmptyNode(),
-      newIdentDefs(ident"info", bindSym"duckdb_function_info"),
+      newIdentDefs(mainInfoArg, bindSym"FunctionInfo"),
       newIdentDefs(rawSym, bindSym"duckdb_data_chunk")],
     body = mainBody,
     pragmas = nnkPragma.newTree(ident"cdecl")))
@@ -802,6 +832,10 @@ macro registerTableFunction*(con: typed, iterSym: typed,
       plist[1].add(newCall(bindSym"newLogicalType", p.kt))
     tfArgs.add(nnkExprEqExpr.newTree(ident"parameters", plist))
   tfArgs.add(nnkExprEqExpr.newTree(ident"projectionPushdown", pushdownVal))
+  # Dispatched through the tableBind/tableInit/tableMain trampolines.
+  tfArgs.add(nnkExprEqExpr.newTree(ident"bindProc", bindProcName))
+  tfArgs.add(nnkExprEqExpr.newTree(ident"initProc", initProcName))
+  tfArgs.add(nnkExprEqExpr.newTree(ident"mainProc", mainProcName))
   if localInitExpr != nil:
     tfArgs.add(nnkExprEqExpr.newTree(ident"initLocalProc", localInitExpr))
 
@@ -816,11 +850,5 @@ macro registerTableFunction*(con: typed, iterSym: typed,
         newDotExpr(newLit p.sym.strVal, ident"cstring"),
         newDotExpr(newCall(bindSym"newLogicalType", p.kt), ident"handle")))
 
-  regStmts.add(newCall(bindSym"duckdb_table_function_set_bind",
-    newDotExpr(tfName, ident"handle"), bindProcName))
-  regStmts.add(newCall(bindSym"duckdb_table_function_set_init",
-    newDotExpr(tfName, ident"handle"), initProcName))
-  regStmts.add(newCall(bindSym"duckdb_table_function_set_function",
-    newDotExpr(tfName, ident"handle"), mainProcName))
   regStmts.add(newCall(bindSym"register", con, tfName))
   result.add(regStmts)
