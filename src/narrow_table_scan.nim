@@ -36,11 +36,13 @@
 ##     release responsibility.
 ##   * The exported ArrowSchema, by contrast, is consumed by
 ##     `duckdb_schema_from_arrow` to build the converted schema and is not the
-##     buffer owner, so it is safe (and correct) to release it once
-##     `convertSchema` returns.
+##     buffer owner, so it is released (and its GLib wrapper freed) on every
+##     path, including when `convertSchema` raises.
 ##   * The ArrowArray struct wrapper is freed after DuckDB copies the C Data
 ##     Interface struct. The underlying Arrow buffers remain owned by DuckDB's
 ##     converted chunk and are released through DuckDB's retained callback.
+##     If conversion fails, DuckDB never took ownership and the array is
+##     released here instead.
 
 when not defined(features.nimdrake.arrow):
   {.error: "narrow_table_scan.nim requires -d:features.nimdrake.arrow".}
@@ -107,13 +109,19 @@ proc buildChunkMeta(schema: Schema, chunk: duckdb_data_chunk): ChunkMeta =
 # serves one window per call without any slicing or copying at fill time.
 
 proc releaseSchema(cAbiSchema: pointer) =
-  ## Call the release callback on an exported ArrowSchema.
-  ## Uses the hand-rolled ArrowSchema type to access the release field.
-  ## Safe to call after `duckdb_schema_from_arrow` because the exported schema
-  ## is not the Arrow buffer owner.
-  var s = cast[ptr ArrowSchema](cAbiSchema)[]
+  ## Releases an exported ArrowSchema and frees its GLib wrapper. Call exactly
+  ## once per export. Safe after `duckdb_schema_from_arrow`: the exported
+  ## schema is not the Arrow buffer owner.
+  ##
+  ## The release callback must run on the exported struct itself (not a copy)
+  ## so the C Data Interface contract holds: the callback marks *that* struct
+  ## released by nulling its `release` field.
+  if cAbiSchema == nil:
+    return
+  let s = cast[ptr ArrowSchema](cAbiSchema)
   if not s.release.isNil:
-    s.release(s.addr)
+    s.release(s)
+  g_free(cAbiSchema)
 
 proc exportArrayForScan(batch: RecordBatch): pointer =
   ## Prefer Narrow's array-only export. Older Narrow 0.0.1 releases only
@@ -192,9 +200,9 @@ proc newMaterialized*(batch: RecordBatch, conn: Connection): QResult[Materialize
   ## it can be registered directly: `conn.register(batch.newMaterialized(conn),
   ## name = "v")`.  No data is copied at scan time (see module header).
   let cSchema = exportSchema(batch.schema)
+  defer: releaseSchema(cSchema)  # also when convertSchema raises
   let convSchema = convertSchema(conn.rawHandle, cSchema)
   defer: duckdb_destroy_arrow_converted_schema(convSchema.addr)
-  releaseSchema(cSchema)
   convertBatchInto(result, conn.rawHandle, batch, convSchema)
   result.rlen = batch.nRows.int
 
@@ -206,20 +214,23 @@ proc newMaterialized*(table: ArrowTable, conn: Connection): QResult[Materialized
   ## the whole table and shared by every batch (all batches of an ArrowTable
   ## share the identical schema), eliminating a redundant export+convert+release
   ## cycle per batch.
+  # Convert from the table's schema up front, so an empty table still gets its
+  # columns, and release both schemas on every path (also if a batch fails).
+  let cSchema = exportSchema(table.schema)
+  defer: releaseSchema(cSchema)
+  let convSchema = convertSchema(conn.rawHandle, cSchema)
+  defer: duckdb_destroy_arrow_converted_schema(convSchema.addr)
+
   let reader = newRecordBatchReader(table)
   var totalRows = 0
-  var convSchema: duckdb_arrow_converted_schema
-  var schemaConverted = false
   for batch in reader.batches:
-    if not schemaConverted:
-      let cSchema = exportSchema(batch.schema)
-      convSchema = convertSchema(conn.rawHandle, cSchema)
-      releaseSchema(cSchema)
-      schemaConverted = true
     convertBatchInto(result, conn.rawHandle, batch, convSchema)
     totalRows += batch.nRows.int
-  if schemaConverted:
-    duckdb_destroy_arrow_converted_schema(convSchema.addr)
+
   if result.meta == nil:
-    result.meta = newChunkMeta(newSeq[Column]())
+    # No batches: convert a single 0-row batch built from the table's schema so
+    # the column metadata exists and `SELECT col FROM name` resolves instead of
+    # failing on an unknown column.
+    let emptyBatch = newRecordBatchBuilder(table.schema).flush()
+    convertBatchInto(result, conn.rawHandle, emptyBatch, convSchema)
   result.rlen = totalRows

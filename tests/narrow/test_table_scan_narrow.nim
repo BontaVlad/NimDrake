@@ -5,15 +5,11 @@ when defined(features.nimdrake.arrow):
   import narrow
   import ../../src/[database, query, qresult, types, complex, arrow, table_scan, narrow_table_scan]
 
-  # Build a materialized DuckDB result from a RecordBatch and register it as a view.
-  proc reg(conn: Connection, batch: RecordBatch, name: static string): QResult[Materialized] =
-    conn.register(newMaterialized(batch, conn), name = name)
-    conn.execute("SELECT * FROM " & name)
-
-  # Build a materialized DuckDB result from an ArrowTable and register it as a view.
-  proc reg(conn: Connection, table: ArrowTable, name: static string): QResult[Materialized] =
-    conn.register(newMaterialized(table, conn), name = name)
-    conn.execute("SELECT * FROM " & name)
+  # The public interface is the `TableSource` concept: `newMaterialized` returns
+  # a `QResult[Materialized]` that already satisfies it, so `conn.register(...)`
+  # followed by `conn.execute("SELECT * FROM <name>")` is all that's required —
+  # exactly the same two-step convention used by tests/test_table_scan.nim. No
+  # test-local wrapper is needed.
 
   suite "narrow table scan — RecordBatch registered as DuckDB view":
     test "single int64 column":
@@ -22,7 +18,8 @@ when defined(features.nimdrake.arrow):
       let batch = newRecordBatch(schema, arr)
 
       let conn = newDatabase().connect()
-      let r = conn.reg(batch, "arrow_ints")
+      conn.register(newMaterialized(batch, conn), name = "arrow_ints")
+      let r = conn.execute("SELECT * FROM arrow_ints")
       check r.len == 3
       var vals: seq[int64] = @[]
       for chunk in r:
@@ -35,7 +32,8 @@ when defined(features.nimdrake.arrow):
       let batch = newRecordBatch(schema, arr)
 
       let conn = newDatabase().connect()
-      let r = conn.reg(batch, "arrow_int32")
+      conn.register(newMaterialized(batch, conn), name = "arrow_int32")
+      let r = conn.execute("SELECT * FROM arrow_int32")
       check r.len == 3
       var vals: seq[int32] = @[]
       for chunk in r:
@@ -48,7 +46,8 @@ when defined(features.nimdrake.arrow):
       let batch = newRecordBatch(schema, arr)
 
       let conn = newDatabase().connect()
-      let r = conn.reg(batch, "arrow_f64")
+      conn.register(newMaterialized(batch, conn), name = "arrow_f64")
+      let r = conn.execute("SELECT * FROM arrow_f64")
       check r.len == 3
       var vals: seq[float64] = @[]
       for chunk in r:
@@ -61,7 +60,8 @@ when defined(features.nimdrake.arrow):
       let batch = newRecordBatch(schema, arr)
 
       let conn = newDatabase().connect()
-      let r = conn.reg(batch, "arrow_f32")
+      conn.register(newMaterialized(batch, conn), name = "arrow_f32")
+      let r = conn.execute("SELECT * FROM arrow_f32")
       check r.len == 3
       var vals: seq[float32] = @[]
       for chunk in r:
@@ -74,7 +74,8 @@ when defined(features.nimdrake.arrow):
       let batch = newRecordBatch(schema, arr)
 
       let conn = newDatabase().connect()
-      let r = conn.reg(batch, "arrow_bool")
+      conn.register(newMaterialized(batch, conn), name = "arrow_bool")
+      let r = conn.execute("SELECT * FROM arrow_bool")
       check r.len == 3
       var vals: seq[bool] = @[]
       for chunk in r:
@@ -87,7 +88,8 @@ when defined(features.nimdrake.arrow):
       let batch = newRecordBatch(schema, arr)
 
       let conn = newDatabase().connect()
-      let r = conn.reg(batch, "arrow_str")
+      conn.register(newMaterialized(batch, conn), name = "arrow_str")
+      let r = conn.execute("SELECT * FROM arrow_str")
       check r.len == 3
       var vals: seq[string] = @[]
       for chunk in r:
@@ -110,7 +112,8 @@ when defined(features.nimdrake.arrow):
       let batch = newRecordBatch(schema, idArr, scoreArr, labelArr, activeArr)
 
       let conn = newDatabase().connect()
-      let r = conn.reg(batch, "arrow_multi")
+      conn.register(newMaterialized(batch, conn), name = "arrow_multi")
+      let r = conn.execute("SELECT * FROM arrow_multi")
       check r.len == 3
       var ids: seq[int64] = @[]
       var scores: seq[float64] = @[]
@@ -138,7 +141,8 @@ when defined(features.nimdrake.arrow):
       let batch = builder.flush()
 
       let conn = newDatabase().connect()
-      let r = conn.reg(batch, "arrow_null_builder")
+      conn.register(newMaterialized(batch, conn), name = "arrow_null_builder")
+      let r = conn.execute("SELECT * FROM arrow_null_builder")
       check r.len == 5
       var nullCount = 0
       var presentCount = 0
@@ -160,7 +164,8 @@ when defined(features.nimdrake.arrow):
       let batch = builder.flush()
 
       let conn = newDatabase().connect()
-      let r = conn.reg(batch, "arrow_str_null_builder")
+      conn.register(newMaterialized(batch, conn), name = "arrow_str_null_builder")
+      let r = conn.execute("SELECT * FROM arrow_str_null_builder")
       check r.len == 3
       var nullCount = 0
       var presentCount = 0
@@ -183,7 +188,8 @@ when defined(features.nimdrake.arrow):
       let batch = builder.flush()
 
       let conn = newDatabase().connect()
-      let r = conn.reg(batch, "arrow_bool_null")
+      conn.register(newMaterialized(batch, conn), name = "arrow_bool_null")
+      let r = conn.execute("SELECT * FROM arrow_bool_null")
       check r.len == 4
       var nullCount = 0
       var presentCount = 0
@@ -205,7 +211,8 @@ when defined(features.nimdrake.arrow):
       let batch = builder.flush()
 
       let conn = newDatabase().connect()
-      let r = conn.reg(batch, "arrow_f64_null")
+      conn.register(newMaterialized(batch, conn), name = "arrow_f64_null")
+      let r = conn.execute("SELECT * FROM arrow_f64_null")
       check r.len == 3
       var nullCount = 0
       var presentCount = 0
@@ -251,8 +258,8 @@ when defined(features.nimdrake.arrow):
       let connA = dbA.connect()
       let connB = dbB.connect()
 
-      discard connA.reg(batchA, "na")
-      discard connB.reg(batchB, "nb")
+      connA.register(newMaterialized(batchA, connA), name = "na")
+      connB.register(newMaterialized(batchB, connB), name = "nb")
 
       let rA = connA.execute("SELECT x FROM na")
       let rB = connB.execute("SELECT y FROM nb")
@@ -275,7 +282,8 @@ when defined(features.nimdrake.arrow):
       let batch = newRecordBatch(schema, smallArr, tinyArr)
 
       let conn = newDatabase().connect()
-      let r = conn.reg(batch, "arrow_small")
+      conn.register(newMaterialized(batch, conn), name = "arrow_small")
+      let r = conn.execute("SELECT * FROM arrow_small")
       check r.len == 2
       var smalls: seq[int16] = @[]
       var tinies: seq[int8] = @[]
@@ -295,7 +303,8 @@ when defined(features.nimdrake.arrow):
       let batch = newRecordBatch(schema, u32Arr, u64Arr)
 
       let conn = newDatabase().connect()
-      let r = conn.reg(batch, "arrow_unsigned")
+      conn.register(newMaterialized(batch, conn), name = "arrow_unsigned")
+      let r = conn.execute("SELECT * FROM arrow_unsigned")
       check r.len == 2
       var u32s: seq[uint32] = @[]
       var u64s: seq[uint64] = @[]
@@ -311,7 +320,8 @@ when defined(features.nimdrake.arrow):
       let batch = newRecordBatch(schema, arr)
 
       let conn = newDatabase().connect()
-      let r = conn.reg(batch, "arrow_empty")
+      conn.register(newMaterialized(batch, conn), name = "arrow_empty")
+      let r = conn.execute("SELECT * FROM arrow_empty")
       check r.len == 0
 
     test "large RecordBatch is split into multiple windows":
@@ -323,7 +333,8 @@ when defined(features.nimdrake.arrow):
       let batch = newRecordBatch(schema, newArray[int64](values))
 
       let conn = newDatabase().connect()
-      let r = conn.reg(batch, "arrow_windows")
+      conn.register(newMaterialized(batch, conn), name = "arrow_windows")
+      let r = conn.execute("SELECT * FROM arrow_windows")
       check r.len == Rows
       var chunkCount = 0
       var seen = 0
@@ -396,7 +407,8 @@ when defined(features.nimdrake.arrow):
         let table = newArrowTable(schema, @[b1, b2])
 
         let conn = newDatabase().connect()
-        let r = conn.reg(table, "arrow_table")
+        conn.register(newMaterialized(table, conn), name = "arrow_table")
+        let r = conn.execute("SELECT * FROM arrow_table")
         check r.len == 5
         var vals: seq[int64] = @[]
         for chunk in r:
@@ -425,7 +437,8 @@ when defined(features.nimdrake.arrow):
         let table = newArrowTable(schema, @[b1, b2])
 
         let conn = newDatabase().connect()
-        let r = conn.reg(table, "arrow_table_multi")
+        conn.register(newMaterialized(table, conn), name = "arrow_table_multi")
+        let r = conn.execute("SELECT * FROM arrow_table_multi")
         check r.len == 4
         var ids: seq[int64] = @[]
         var names: seq[string] = @[]
@@ -444,8 +457,12 @@ when defined(features.nimdrake.arrow):
         let table = newArrowTable(schema, newSeq[RecordBatch]())
 
         let conn = newDatabase().connect()
-        let r = conn.reg(table, "arrow_table_empty")
+        conn.register(newMaterialized(table, conn), name = "arrow_table_empty")
+        let r = conn.execute("SELECT * FROM arrow_table_empty")
         check r.len == 0
+        # The schema's columns exist even with no batches (selecting by name
+        # used to fail with an unknown-column error).
+        check conn.execute("SELECT x FROM arrow_table_empty").len == 0
 
 else:
   echo "Skipping narrow table scan tests: arrow feature not enabled"
