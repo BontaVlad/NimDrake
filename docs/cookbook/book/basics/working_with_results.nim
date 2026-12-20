@@ -1,7 +1,7 @@
 import nimib, nimibook
 import ../cookbook_theme
 import nimdrake
-import std/options
+import std/[options, json]
 
 nbInit(theme = useCookbook)
 
@@ -9,9 +9,9 @@ nbText: """
 # Reading Results
 
 Every `execute` call returns a `QResult`. This chapter shows how to print it,
-take one value, map rows to Nim objects, and read a column or a whole result
-directly. Start with the first recipes; the later ones are for large results
-and tight loops.
+query straight into Nim values, map rows to Nim objects, and read a column or
+a whole result directly. Start with the first recipes; the later ones are for
+large results and tight loops.
 
 ## Print a result
 
@@ -24,7 +24,116 @@ nbCodeInBlock:
   echo con.execute("SELECT 1 AS id, 'hello' AS msg")
 
 nbText: """
-## Get a single value
+## Query straight into objects
+
+`all(T, sql)` runs the query and decodes every row into your object `T`. Pass
+query arguments (a tuple or object) after the SQL. With `$name` placeholders
+the tuple or object fields bind by name, so order does not matter.
+"""
+
+nbCodeInBlock:
+  type Person = object
+    id: int64
+    name: string
+    note: Option[string]
+
+  let con = newDatabase().connect()
+  con.execute("CREATE TABLE person (id BIGINT, name VARCHAR, note VARCHAR)")
+  con.execute("""
+    INSERT INTO person VALUES (1, 'ada', 'admin'), (2, 'linus', NULL)
+  """)
+
+  for p in con.all(Person, "SELECT * FROM person ORDER BY id"):
+    echo p.id, " ", p.name, " note=", p.note.get("-")
+
+  let filtered = con.all(Person,
+    "SELECT * FROM person WHERE id >= $minId ORDER BY id", (minId: 2'i64,))
+  echo filtered.len, " filtered: ", filtered[0].name
+
+nbText: """
+## Get one row
+
+`one(T, sql)` returns `some(row)` when the query returns one row and
+`none(T)` when it returns nothing. More than one row raises `ValueError`.
+"""
+
+nbCodeInBlock:
+  type Person = object
+    id: int64
+    name: string
+    note: Option[string]
+
+  let con = newDatabase().connect()
+  con.execute("CREATE TABLE person (id BIGINT, name VARCHAR, note VARCHAR)")
+  con.execute("INSERT INTO person VALUES (1, 'ada', 'admin'), (2, 'linus', NULL)")
+
+  let found = con.one(Person, "SELECT * FROM person WHERE id = $id", (id: 2'i64,))
+  echo found.isSome, " ", found.get.name
+
+  echo con.one(Person, "SELECT * FROM person WHERE id = 99").isNone
+
+nbText: """
+## Get one value
+
+`value(T, sql)` expects exactly one row and one column and returns it as a
+scalar Nim value: `int64`, `int32`, `int`, `float64`, `string`, `bool`,
+`DateTime`, `DecimalType`, `Uuid`, and so on. The column's DuckDB kind must
+match `T`. A NULL raises `ValueError` unless `T` is `Option[U]`.
+"""
+
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  con.execute("CREATE TABLE person (id BIGINT, name VARCHAR)")
+  con.execute("INSERT INTO person VALUES (1, 'ada'), (2, 'linus')")
+
+  echo con.value(int64, "SELECT count(*) FROM person")
+  echo con.value(string, "SELECT name FROM person WHERE id = ?", (1'i64,))
+  let missing = con.value(Option[string], "SELECT NULL::VARCHAR")
+  echo missing.isNone
+
+nbText: """
+## Stream straight into objects
+
+`stream(T, sql)` prepares the query, streams the result chunk by chunk, and
+yields each row as `T`. Memory stays bounded on large results, and the
+connection stays busy until the loop ends.
+"""
+
+nbCodeInBlock:
+  type Person = object
+    id: int64
+    name: string
+    note: Option[string]
+
+  let con = newDatabase().connect()
+  con.execute("CREATE TABLE person (id BIGINT, name VARCHAR, note VARCHAR)")
+  con.execute("INSERT INTO person VALUES (1, 'ada', 'admin'), (2, 'linus', NULL)")
+
+  for p in con.stream(Person, "SELECT * FROM person ORDER BY id"):
+    echo p.id, " ", p.name
+
+nbText: """
+## Show, JSON and CSV
+
+`show(result, maxRows = 20)` prints a table preview (a blank row marks rows
+left out). `toJson` turns the result into an array of objects, and `toCsv`
+formats it as RFC 4180 CSV with NULLs as empty fields.
+"""
+
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  let r = con.execute("""
+    SELECT 1 AS id, 'ada' AS name, [1, 2] AS tags
+    UNION ALL SELECT 2, 'linus', [3]
+    ORDER BY id
+  """)
+
+  echo r.show(maxRows = 1)
+  echo r.toJson()
+  echo r.toCsv(header = false)
+
+nbText: """
+## Get a single cell
 
 `scalar` returns the first cell of the result as a `NimValue`. Pass a
 `DuckType` to get a typed Nim value instead.
@@ -228,9 +337,14 @@ nbText: """
 
 | I want to... | Use |
 | --- | --- |
-| Print a result or debug a query | `echo result` |
-| Get one value | `result.scalar(DuckType.BigInt)` |
-| Map rows to Nim objects | `result.rows(T)` or `result.toSeq(T)` |
+| Print a result or debug a query | `echo result` or `result.show(maxRows = 5)` |
+| Query rows as objects in one call | `con.all(T, sql)` |
+| At most one row as an object | `con.one(T, sql)` |
+| Exactly one scalar value | `con.value(T, sql)` |
+| Stream rows as objects in bounded memory | `con.stream(T, sql)` |
+| Export a result | `result.toJson()` or `result.toCsv()` |
+| First cell as a `NimValue` or typed value | `result.scalar(DuckType.BigInt)` |
+| Map rows to Nim objects from a `QResult` | `result.rows(T)` or `result.toSeq(T)` |
 | Read one column as a Nim seq | `chunk["col"].bindAs(DuckType.X).toSeq` |
 | Keep NULLs as `Option` | `toSeqOpt` or `itemsOpt` |
 | Process a huge result in bounded memory | `executeStreaming` |

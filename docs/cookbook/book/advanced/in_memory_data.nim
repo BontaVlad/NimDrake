@@ -1,6 +1,7 @@
 import nimib, nimibook
 import ../cookbook_theme
 import nimdrake
+import std/options
 
 nbInit(theme = useCookbook)
 
@@ -10,6 +11,46 @@ nbText: """
 `con.register` exposes a NimDrake result or your own Nim data as a DuckDB view,
 so SQL can filter, join, and aggregate data that already lives in memory.
 Registration creates a view backed by DuckDB's `nim_tbl_scan` table function.
+"""
+
+nbText: """
+## Register a seq of objects
+
+The shortest path is to register a `seq` of Nim objects. Each field becomes a
+column, in declaration order, and an `Option[T]` field becomes a nullable
+column. The view is named `name = "..."` (or after the variable when `name` is
+omitted).
+"""
+
+nbCode:
+  type Person = object
+    id: int64
+    name: string
+    age: Option[int32]
+
+nbCodeInBlock:
+  let people = @[
+    Person(id: 1, name: "Ada", age: some(36'i32)),
+    Person(id: 2, name: "Linus", age: none(int32)),
+    Person(id: 3, name: "Grace", age: some(45'i32)),
+  ]
+
+  let con = newDatabase().connect()
+  con.register(people, name = "people")
+
+  echo con.execute("""
+    SELECT name, age
+    FROM people
+    WHERE age IS NULL OR age >= 40
+    ORDER BY id
+  """)
+
+nbText: """
+`register` copies the sequence into a snapshot: later changes to `people` are
+not visible in SQL until you call `register` again. Scalar fields, `Option`,
+enums, dates and times, `DecimalType`, `Uuid`, and `seq[byte]` are supported.
+Nested `seq`, object, tuple, and `Table` fields are rejected at compile time;
+use a custom `TableSource` for those.
 """
 
 nbText: """
@@ -221,9 +262,10 @@ nbText: """
 
 | Requirement | Use |
 | --- | --- |
+| Query a `seq` of Nim objects | Register the `seq` (snapshot copy) |
 | Reuse a finite query result | Register a materialized `QResult` |
 | Convert a finite stream into a reusable view | Register a streaming `QResult` (materialized eagerly) |
-| Read live Nim-owned data | Implement a custom `TableSource` |
+| Read live Nim-owned data or nested fields | Implement a custom `TableSource` |
 | Accept SQL arguments | Register a table function |
 | Persist data after the process exits | Insert into a DuckDB table |
 

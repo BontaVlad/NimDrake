@@ -467,3 +467,119 @@ suite "Test struct_mapping — seq[Object] via ToSeq":
       ).toSeqInto(into)
     check into.len == 1
     check into[0].attrs["y"] == 4'i32
+
+suite "Test struct_mapping — tuple rows":
+
+  test "anonymous tuples decode positionally via rows and toSeq":
+    let con = newDatabase().connect()
+    let res = con.execute("""
+      SELECT 1::BIGINT AS id, 'Ada' AS name
+      UNION ALL
+      SELECT 2::BIGINT, 'Linus'
+      ORDER BY 1
+    """)
+    var got: seq[(int64, string)] = @[]
+    for (id, name) in res.rows((int64, string)):
+      got.add((id, name))
+    check got == @[(1'i64, "Ada"), (2'i64, "Linus")]
+
+    let materialized = con.execute("""
+      SELECT 1::BIGINT AS id, 'Ada' AS name
+      UNION ALL
+      SELECT 2::BIGINT, 'Linus'
+      ORDER BY 1
+    """).toSeq((int64, string))
+    check materialized == got
+
+  test "named tuples decode positionally":
+    let con = newDatabase().connect()
+    type PersonRow = tuple[id: int64, name: string]
+    let rows = con.execute(
+      "SELECT 3::BIGINT, 'Grace'"
+    ).toSeq(PersonRow)
+    check rows.len == 1
+    check rows[0].id == 3
+    check rows[0].name == "Grace"
+
+  test "tuple fields support Option, seq, nested objects, DecimalType, Table":
+    let con = newDatabase().connect()
+    type
+      Address = object
+        city: string
+        zip: int32
+    let row = con.execute("""
+      SELECT 7::BIGINT AS id,
+        NULL::VARCHAR AS nickname,
+        [1, 2]::INTEGER[] AS scores,
+        {'city': 'Paris', 'zip': 75001} AS address,
+        12.34::DECIMAL(10, 2) AS price,
+        MAP {'k': 9::INTEGER} AS attrs
+    """).toSeq((
+      int64, Option[string], seq[int32], Address, DecimalType,
+      tbl.Table[string, int32]
+    ))[0]
+    check row[0] == 7
+    check row[1].isNone
+    check row[2] == @[1'i32, 2'i32]
+    check row[3] == Address(city: "Paris", zip: 75001)
+    check $row[4] == "12.34"
+    check row[5]["k"] == 9'i32
+
+  test "tuple decodes a SQL NULL Option and some value":
+    let con = newDatabase().connect()
+    let rows = con.execute("""
+      SELECT 1::BIGINT, NULL::INTEGER
+      UNION ALL
+      SELECT 2::BIGINT, 5::INTEGER
+      ORDER BY 1
+    """).toSeq((int64, Option[int32]))
+    check rows[0][1].isNone
+    check rows[1][1] == some(5'i32)
+
+  test "tuple arity mismatch raises ValueError":
+    let con = newDatabase().connect()
+    expect ValueError:
+      discard con.execute("SELECT 1::BIGINT, 2::BIGINT").toSeq((int64,))
+    expect ValueError:
+      discard con.execute("SELECT 1::BIGINT").toSeq((int64, string))
+    expect ValueError:
+      for _ in con.execute("SELECT 1::BIGINT").rows((int64, string)):
+        discard
+
+  test "streaming results decode tuples via toSeq, rows and toSeqInto":
+    let con = newDatabase().connect()
+    let stmt = con.newStatement("""
+      SELECT 1::BIGINT AS id, 'a' AS name
+      UNION ALL
+      SELECT 2::BIGINT, 'b'
+      ORDER BY 1
+    """)
+    let rows = con.executeStreaming(stmt).toSeq((int64, string))
+    check rows == @[(1'i64, "a"), (2'i64, "b")]
+
+    let stmt2 = con.newStatement("""
+      SELECT 3::BIGINT, 'c' UNION ALL SELECT 4::BIGINT, 'd' ORDER BY 1
+    """)
+    var streamed: seq[(int64, string)] = @[]
+    for (id, name) in con.executeStreaming(stmt2).rows((int64, string)):
+      streamed.add((id, name))
+    check streamed == @[(3'i64, "c"), (4'i64, "d")]
+
+    let stmt3 = con.newStatement("""
+      SELECT 5::BIGINT, 'e' UNION ALL SELECT 6::BIGINT, 'f' ORDER BY 1
+    """)
+    var into: seq[(int64, string)] = @[]
+    con.executeStreaming(stmt3).toSeqInto(into)
+    check into == @[(5'i64, "e"), (6'i64, "f")]
+
+  test "chunk-level toSeq and rows decode tuples":
+    let con = newDatabase().connect()
+    let res = con.execute("""
+      SELECT 1::BIGINT, 'x' UNION ALL SELECT 2::BIGINT, 'y' ORDER BY 1
+    """)
+    var chunkRows: seq[(int64, string)] = @[]
+    for chunk in res:
+      chunkRows.add(chunk.toSeq((int64, string)))
+      for row in chunk.rows((int64, string)):
+        check row[0] == 1'i64 or row[0] == 2'i64
+    check chunkRows == @[(1'i64, "x"), (2'i64, "y")]

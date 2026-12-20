@@ -918,7 +918,36 @@ proc renderInlineQuery(n: NimNode; params: var Params; qb: QueryBuilder): string
 # Macros
 # ---------------------------------------------------------------------------
 
-macro query*(con: typed; body: untyped): untyped =
+proc queryResultAs[T: object | tuple](res: QResult[Materialized],
+                                      _: typedesc[T]): seq[T] =
+  ## Decodes a materialized DSL result into objects of type `T`.
+  toSeq(res, T)
+
+proc buildQueryBody(con, body: NimNode, typedResult: NimNode = nil): NimNode {.compileTime.} =
+  ## Builds the statement list for a `query` macro expansion. When
+  ## `typedResult` is non-nil, decodes the materialized result as `seq[T]`.
+  var q = newQueryBuilder()
+  applyQueryNode(body, q)
+  let sql = queryAsString(q, body)
+  expectKind con, {nnkIdent, nnkSym, nnkDotExpr, nnkCall, nnkBracketExpr,
+                   nnkHiddenStdConv, nnkHiddenCallConv, nnkCheckedFieldExpr,
+                   nnkDerefExpr, nnkAddr, nnkPar}
+  let stmtSym = genSym(nskLet, "stmt")
+  result = newStmtList()
+  result.add newLetStmt(stmtSym, newCall(bindSym"newStatement", con, newLit(sql)))
+  if q.params.len > 0:
+    for i, p in q.params:
+      result.add newTree(nnkDiscardStmt, newCall(bindSym"bindVal",
+        stmtSym, newLit(i + 1), p))
+  if typedResult.isNil:
+    result.add newCall(bindSym"executeMaterialized", con, stmtSym)
+  else:
+    let resSym = genSym(nskLet, "res")
+    result.add newLetStmt(resSym,
+      newCall(bindSym"executeMaterialized", con, stmtSym))
+    result.add newCall(bindSym"queryResultAs", resSym, typedResult)
+
+macro query*(con: typed; args: varargs[untyped]): untyped =
   ## Compile-time SQL DSL.
   ##
   ## `query(con): select thread(id) where id == ?userId`
@@ -933,19 +962,23 @@ macro query*(con: typed; body: untyped): untyped =
   ## Returns `QResult[Materialized]`. For SELECT/INSERT…RETURNING use
   ## `res.chunks`; for INSERT/UPDATE/DELETE use `res.rowsChanged`.
   ##
+  ## Typed-result form: `query(con, T): select ...` decodes the materialized
+  ## rows into `seq[T]` using the same field-matching rules as `toSeq(T)`
+  ## (`nimdrake/struct_mapping`):
+  ##
+  ## .. code-block:: nim
+  ##   type Article = object
+  ##     id: int32
+  ##     title: string
+  ##   let rows = query(con, Article):
+  ##     select article(id, title)
+  ##     orderby id
+  ##
   ## For "swallow unique-violation" patterns, wrap a `query` call in a
   ## plain `try`/`except OperationError`.
-  var q = newQueryBuilder()
-  applyQueryNode(body, q)
-  let sql = queryAsString(q, body)
-  expectKind con, {nnkIdent, nnkSym, nnkDotExpr, nnkCall, nnkBracketExpr,
-                   nnkHiddenStdConv, nnkHiddenCallConv, nnkCheckedFieldExpr,
-                   nnkDerefExpr, nnkAddr, nnkPar}
-  let stmtSym = genSym(nskLet, "stmt")
-  result = newStmtList()
-  result.add newLetStmt(stmtSym, newCall(bindSym"newStatement", con, newLit(sql)))
-  if q.params.len > 0:
-    for i, p in q.params:
-      result.add newTree(nnkDiscardStmt, newCall(bindSym"bindVal",
-        stmtSym, newLit(i + 1), p))
-  result.add newCall(bindSym"executeMaterialized", con, stmtSym)
+  if args.len == 1:
+    result = buildQueryBody(con, args[0])
+  elif args.len == 2:
+    result = buildQueryBody(con, args[1], args[0])
+  else:
+    error("query expects query(con): <clauses> or query(con, T): <clauses>", con)

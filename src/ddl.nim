@@ -9,6 +9,12 @@
 ## value type, `DecimalType` as `DECIMAL(18,3)` by default (or the width/scale
 ## from the `duckDecimal(width, scale)` field pragma), `Table[K, V]` and
 ## `OrderedTable[K, V]` as `MAP(K, V)`, and objects/tuples as `STRUCT`.
+##
+## Table columns can carry field pragmas: `sqlName` renames the column (or
+## nested STRUCT member), `primaryKey`, `notNull` and `unique` add column
+## constraints, and `sqlDefault` adds a raw SQL `DEFAULT` expression. Constraint
+## pragmas are only valid on top-level `createTable` columns; `sqlName` and
+## `duckDecimal` also work on nested STRUCT fields.
 
 import std/[macros, options, strutils, tables]
 
@@ -18,56 +24,13 @@ import uuid4
 import ./compatibility/decimal_compat
 import ./database
 import ./ffi
+import ./field_pragmas
 import ./qresult
 import ./query
 import ./types
+from ./fetch import value
 
-template duckDecimal*(width, scale: static int) {.pragma.}
-  ## Sets the DuckDB `DECIMAL(width, scale)` precision for a `DecimalType`
-  ## field, directly or inside `Option`/`seq` wrappers. `width` must be in
-  ## 1..38 and `scale` in 0..width; both are checked at compile time.
-
-when defined(nimHasFieldCustomPragmas):
-  proc fieldCustomPragmas(field: NimNode): NimNode {.
-      magic: "SymCustomPragmas", noSideEffect.}
-
-proc findFieldPragmaInObject(node: NimNode, fieldName: string): NimNode =
-  ## Fallback for Nim versions without `SymCustomPragmas`: searches the
-  ## object AST for `fieldName` and returns its pragma node.
-  case node.kind
-  of nnkIdentDefs:
-    for i in 0 ..< node.len - 2:
-      let nameNode = node[i]
-      if nameNode.kind == nnkPragmaExpr and $nameNode[0] == fieldName:
-        return nameNode[1]
-  of nnkRecList, nnkRecCase, nnkRecWhen:
-    for child in node:
-      result = findFieldPragmaInObject(child, fieldName)
-      if result != nil:
-        return
-  else:
-    discard
-
-macro decimalPragmaArgs(field: typed): untyped =
-  ## Expands to `(width, scale)` from the field's `duckDecimal` pragma.
-  var pragmas: NimNode = nil
-  let fieldSym = if field.kind == nnkDotExpr: field[1] else: field
-  when defined(nimHasFieldCustomPragmas):
-    pragmas = fieldCustomPragmas(fieldSym)
-  else:
-    {.push warning[Deprecated]: off.}
-    let owner = fieldSym.owner
-    {.pop.}
-    let impl = owner.getImpl
-    if impl.kind == nnkTypeDef:
-      pragmas = findFieldPragmaInObject(impl[2], $fieldSym)
-  if pragmas == nil:
-    error("duckDecimal pragma not found for field " & field.repr, field)
-  for p in pragmas:
-    if p.kind in {nnkCall, nnkCommand} and p.len >= 3 and
-        p[0].eqIdent("duckDecimal"):
-      return newTree(nnkTupleConstr, p[1], p[2])
-  error("duckDecimal pragma not found for field " & field.repr, field)
+export field_pragmas
 
 template optionInner[U](_: typedesc[Option[U]]): typedesc = U
 template seqInner[U](_: typedesc[seq[U]]): typedesc = U
@@ -106,9 +69,11 @@ proc quoteIdent*(name: string): string =
       result.add(character)
   result.add('"')
 
-proc logicalTypeForImpl[T](_: typedesc[T], width, scale: static int): LogicalType
+proc logicalTypeForImpl[T](_: typedesc[T], width, scale: static int,
+                           nested: static bool): LogicalType
 
-proc structLogicalTypeOf[T: object | tuple](_: typedesc[T]): LogicalType
+proc structLogicalTypeOf[T: object | tuple](_: typedesc[T],
+                                            nested: static bool): LogicalType
 
 proc logicalTypeFor*[T](_: typedesc[T]): LogicalType =
   ## The DuckDB logical type for Nim type `T`: scalars map via `toDuckType`,
@@ -116,10 +81,13 @@ proc logicalTypeFor*[T](_: typedesc[T]): LogicalType =
   ## the `$` labels, `DecimalType` becomes DECIMAL(18, 3) (or the width/scale
   ## from a field's `duckDecimal` pragma), `Table[K, V]`/`OrderedTable[K, V]`
   ## become MAP(K, V), and objects/tuples without a scalar mapping become
-  ## STRUCT. Raises at compile time for unsupported types.
-  logicalTypeForImpl(T, 18, 3)
+  ## STRUCT (field names honor `sqlName`; constraint pragmas are ignored at
+  ## top level and rejected on nested STRUCT fields). Raises at compile time
+  ## for unsupported types.
+  logicalTypeForImpl(T, 18, 3, false)
 
-proc logicalTypeForImpl[T](_: typedesc[T], width, scale: static int): LogicalType =
+proc logicalTypeForImpl[T](_: typedesc[T], width, scale: static int,
+                           nested: static bool): LogicalType =
   when T is DecimalType:
     newLogicalType(duckdb_create_decimal_type(uint8(width), uint8(scale)))
   elif T is seq[byte]:
@@ -127,15 +95,16 @@ proc logicalTypeForImpl[T](_: typedesc[T], width, scale: static int): LogicalTyp
   elif T is seq:
     type Element = typeof(default(T)[0])
     newLogicalType(duckdb_create_list_type(
-      logicalTypeForImpl(Element, width, scale).handle))
+      logicalTypeForImpl(Element, width, scale, true).handle))
   elif T is Option:
     type Value = typeof(default(T).get())
-    logicalTypeForImpl(Value, width, scale)
+    logicalTypeForImpl(Value, width, scale, nested)
   elif T is Table or T is OrderedTable:
     type Key = mapKeyType(T)
     type Value = mapValueType(T)
     newLogicalType(duckdb_create_map_type(
-      logicalTypeFor(Key).handle, logicalTypeFor(Value).handle))
+      logicalTypeForImpl(Key, 18, 3, true).handle,
+      logicalTypeForImpl(Value, 18, 3, true).handle))
   elif T is enum:
     var labels: seq[string]
     for value in low(T)..high(T):
@@ -148,11 +117,11 @@ proc logicalTypeForImpl[T](_: typedesc[T], width, scale: static int): LogicalTyp
   elif T is object:
     const kind = toDuckType(T)
     when kind == DuckType.Invalid:
-      structLogicalTypeOf(T)
+      structLogicalTypeOf(T, nested)
     else:
       newLogicalType(kind)
   elif T is tuple:
-    structLogicalTypeOf(T)
+    structLogicalTypeOf(T, nested)
   else:
     const kind = toDuckType(T)
     when kind == DuckType.Invalid:
@@ -160,20 +129,28 @@ proc logicalTypeForImpl[T](_: typedesc[T], width, scale: static int): LogicalTyp
     else:
       newLogicalType(kind)
 
-proc structLogicalTypeOf[T: object | tuple](_: typedesc[T]): LogicalType =
+proc structLogicalTypeOf[T: object | tuple](_: typedesc[T],
+                                            nested: static bool): LogicalType =
   ## A STRUCT logical type whose children mirror the fields of `T`.
   var value: T
   var childNames: seq[string]
   var childTypes: seq[LogicalType]
   for name, field in fieldPairs(value):
+    when nested:
+      rejectNestedColumnPragmas(field)
     let index = childNames.len
-    childNames.add(if name.len == 0: "field" & $index else: name)
+    when hasCustomPragma(field, sqlName):
+      const memberName = stringPragmaArg(field, "sqlName")
+      childNames.add(memberName)
+    else:
+      childNames.add(if name.len == 0: "field" & $index else: name)
     when hasCustomPragma(field, duckDecimal):
       const pragma = decimalPragmaArgs(field)
       validateDecimalPragma(typeof(field), pragma[0], pragma[1])
-      childTypes.add(logicalTypeForImpl(typeof(field), pragma[0], pragma[1]))
+      childTypes.add(logicalTypeForImpl(
+        typeof(field), pragma[0], pragma[1], true))
     else:
-      childTypes.add(logicalTypeFor(typeof(field)))
+      childTypes.add(logicalTypeForImpl(typeof(field), 18, 3, true))
 
   if childTypes.len == 0:
     raise newException(ValueError, "cannot create an empty STRUCT for " & $T)
@@ -210,51 +187,63 @@ proc sqlTypeName(kind: DuckType): string =
   else:
     raise newException(ValueError, "no SQL name for " & $kind)
 
-proc sqlTypeForImpl[T](_: typedesc[T], width, scale: static int): string
+proc sqlTypeForImpl[T](_: typedesc[T], width, scale: static int,
+                       nested: static bool): string
 
 proc sqlTypeFor*[T](_: typedesc[T]): string =
   ## The DuckDB SQL type name for Nim type `T`, mirroring `logicalTypeFor`:
   ## e.g. `sqlTypeFor(seq[int32]) == "INTEGER[]"`, `sqlTypeFor(DecimalType) ==
   ## "DECIMAL(18,3)"` and `sqlTypeFor(Table[string, int32]) ==
   ## "MAP(VARCHAR, INTEGER)"`. A `duckDecimal(width, scale)` pragma on an
-  ## object field selects that field's decimal precision. Raises `ValueError`
-  ## for scalar kinds without an SQL name and fails at compile time for
-  ## unsupported types.
-  sqlTypeForImpl(T, 18, 3)
+  ## object field selects that field's decimal precision, and `sqlName` selects
+  ## the STRUCT member name. Raises `ValueError` for scalar kinds without an
+  ## SQL name and fails at compile time for unsupported types or constraint
+  ## pragmas on nested STRUCT fields.
+  sqlTypeForImpl(T, 18, 3, false)
 
-proc sqlStructFields[T](_: typedesc[T]): string =
+proc sqlStructFields[T](_: typedesc[T], nested: static bool): string =
   var value: T
   var fields: seq[string]
   for name, field in fieldPairs(value):
+    when nested:
+      rejectNestedColumnPragmas(field)
     let index = fields.len
-    let fieldName = if name.len == 0: "field" & $index else: name
+    var fieldName: string
+    when hasCustomPragma(field, sqlName):
+      const pragmaName = stringPragmaArg(field, "sqlName")
+      fieldName = pragmaName
+    else:
+      fieldName = if name.len == 0: "field" & $index else: name
     when hasCustomPragma(field, duckDecimal):
       const pragma = decimalPragmaArgs(field)
       validateDecimalPragma(typeof(field), pragma[0], pragma[1])
       fields.add(quoteIdent(fieldName) & " " &
-        sqlTypeForImpl(typeof(field), pragma[0], pragma[1]))
+        sqlTypeForImpl(typeof(field), pragma[0], pragma[1], true))
     else:
-      fields.add(quoteIdent(fieldName) & " " & sqlTypeFor(typeof(field)))
+      fields.add(quoteIdent(fieldName) & " " &
+        sqlTypeForImpl(typeof(field), 18, 3, true))
   fields.join(", ")
 
-proc sqlStructType[T](_: typedesc[T]): string =
-  "STRUCT(" & sqlStructFields(T) & ")"
+proc sqlStructType[T](_: typedesc[T], nested: static bool): string =
+  "STRUCT(" & sqlStructFields(T, nested) & ")"
 
-proc sqlTypeForImpl[T](_: typedesc[T], width, scale: static int): string =
+proc sqlTypeForImpl[T](_: typedesc[T], width, scale: static int,
+                       nested: static bool): string =
   when T is DecimalType:
     "DECIMAL(" & $width & "," & $scale & ")"
   elif T is seq[byte]:
     "BLOB"
   elif T is seq:
     type Element = typeof(default(T)[0])
-    sqlTypeForImpl(Element, width, scale) & "[]"
+    sqlTypeForImpl(Element, width, scale, true) & "[]"
   elif T is Option:
     type Value = typeof(default(T).get())
-    sqlTypeForImpl(Value, width, scale)
+    sqlTypeForImpl(Value, width, scale, nested)
   elif T is Table or T is OrderedTable:
     type Key = mapKeyType(T)
     type Value = mapValueType(T)
-    "MAP(" & sqlTypeFor(Key) & ", " & sqlTypeFor(Value) & ")"
+    "MAP(" & sqlTypeForImpl(Key, 18, 3, true) & ", " &
+      sqlTypeForImpl(Value, 18, 3, true) & ")"
   elif T is enum:
     var labels: seq[string]
     for value in low(T)..high(T):
@@ -263,11 +252,11 @@ proc sqlTypeForImpl[T](_: typedesc[T], width, scale: static int): string =
   elif T is object:
     const kind = toDuckType(T)
     when kind == DuckType.Invalid:
-      sqlStructType(T)
+      sqlStructType(T, nested)
     else:
       sqlTypeName(kind)
   elif T is tuple:
-    sqlStructType(T)
+    sqlStructType(T, nested)
   else:
     const kind = toDuckType(T)
     when kind == DuckType.Invalid:
@@ -277,15 +266,85 @@ proc sqlTypeForImpl[T](_: typedesc[T], width, scale: static int): string =
 
 # Table and named-type creation
 
+proc tableColumnsDDL[T: object](_: typedesc[T]): string =
+  ## Column definitions for `createTable`, including `sqlName` and constraint
+  ## pragmas on top-level fields.
+  type ColumnSpec = object
+    name: string
+    typeSql: string
+    isPrimaryKey: bool
+    isNotNull: bool
+    isUnique: bool
+    defaultSql: string
+  var value: T
+  var specs: seq[ColumnSpec]
+  var primaryKeys: seq[string]
+  for fieldName, field in fieldPairs(value):
+    var spec = ColumnSpec(name: fieldName)
+    when hasCustomPragma(field, sqlName):
+      const pragmaName = stringPragmaArg(field, "sqlName")
+      spec.name = pragmaName
+    when hasCustomPragma(field, primaryKey):
+      spec.isPrimaryKey = true
+    when hasCustomPragma(field, notNull):
+      spec.isNotNull = true
+    when hasCustomPragma(field, unique):
+      spec.isUnique = true
+    when hasCustomPragma(field, sqlDefault):
+      const defaultExpr = stringPragmaArg(field, "sqlDefault")
+      spec.defaultSql = defaultExpr
+    when hasCustomPragma(field, duckDecimal):
+      const pragma = decimalPragmaArgs(field)
+      validateDecimalPragma(typeof(field), pragma[0], pragma[1])
+      spec.typeSql = sqlTypeForImpl(typeof(field), pragma[0], pragma[1], true)
+    else:
+      spec.typeSql = sqlTypeForImpl(typeof(field), 18, 3, true)
+    if spec.isPrimaryKey:
+      primaryKeys.add quoteIdent(spec.name)
+    specs.add spec
+
+  var definitions: seq[string]
+  for spec in specs:
+    var definition = quoteIdent(spec.name) & " " & spec.typeSql
+    if spec.isPrimaryKey and primaryKeys.len == 1:
+      definition.add " PRIMARY KEY"
+    if spec.isNotNull:
+      definition.add " NOT NULL"
+    if spec.isUnique:
+      definition.add " UNIQUE"
+    if spec.defaultSql.len > 0:
+      definition.add " DEFAULT " & spec.defaultSql
+    definitions.add definition
+  if primaryKeys.len > 1:
+    definitions.add "PRIMARY KEY (" & primaryKeys.join(", ") & ")"
+  definitions.join(", ")
+
 proc createTable*[T: object](connection: Connection, tableName: string,
-                             _: typedesc[T], orReplace = false) =
+                             _: typedesc[T], orReplace = false,
+                             ifNotExists = false) =
   ## Creates a table whose columns mirror the fields of object `T`. Field
   ## types use the same mapping as `sqlTypeFor`, including `DecimalType`
   ## (default `DECIMAL(18,3)` or the field's `duckDecimal` pragma) and
   ## `Table`/`OrderedTable` fields as `MAP`.
+  ##
+  ## Field pragmas shape the DDL: `sqlName("name")` renames the column,
+  ## `primaryKey` makes a single column `PRIMARY KEY` or, on several fields, a
+  ## composite `PRIMARY KEY (a, b)` in field order, `notNull` and `unique` add
+  ## those column constraints, and `sqlDefault("expr")` adds `DEFAULT <expr>`
+  ## (raw SQL text: trusted constants only).
+  ##
+  ## `orReplace = true` drops any existing table first
+  ## (`CREATE OR REPLACE TABLE`); `ifNotExists = true` keeps an existing table
+  ## (`CREATE TABLE IF NOT EXISTS`). Passing both raises `ValueError`.
+  if orReplace and ifNotExists:
+    raise newException(ValueError,
+      "createTable: orReplace and ifNotExists cannot both be true")
+  let statement =
+    if orReplace: "CREATE OR REPLACE TABLE "
+    elif ifNotExists: "CREATE TABLE IF NOT EXISTS "
+    else: "CREATE TABLE "
   discard connection.execute(
-    (if orReplace: "CREATE OR REPLACE TABLE " else: "CREATE TABLE ") &
-    quoteIdent(tableName) & " (" & sqlStructFields(T) & ")")
+    statement & quoteIdent(tableName) & " (" & tableColumnsDDL(T) & ")")
 
 proc createdTypeLogicalType(connection: Connection,
                             typeName: string): LogicalType =
@@ -299,10 +358,12 @@ proc createType*[T](connection: Connection, _: typedesc[T],
                     typeName: string = $T,
                     orReplace = false): LogicalType =
   ## Creates a persistent named alias for the mapped type of `T`: a STRUCT
-  ## for objects and tuples, an ENUM for Nim enums, `DECIMAL` for
-  ## `DecimalType` (honoring `duckDecimal` field pragmas inside objects), or
-  ## `MAP` for `Table`/`OrderedTable`. Returns the logical type of the created
-  ## name (see `createdTypeLogicalType`).
+  ## for objects and tuples (member names honor `sqlName` field pragmas;
+  ## constraint pragmas only apply to `createTable` and are ignored at the
+  ## top level, rejected on nested STRUCT fields), an ENUM for Nim enums,
+  ## `DECIMAL` for `DecimalType` (honoring `duckDecimal` field pragmas inside
+  ## objects), or `MAP` for `Table`/`OrderedTable`. Returns the logical type
+  ## of the created name (see `createdTypeLogicalType`).
   result = logicalTypeFor(T)
   discard connection.execute(
     (if orReplace: "CREATE OR REPLACE TYPE " else: "CREATE TYPE ") &
@@ -328,3 +389,31 @@ proc createUnionType*(connection: Connection, typeName, membersDDL: string,
     quoteIdent(typeName) & " AS UNION(" & membersDDL & ")"
   )
   connection.createdTypeLogicalType(typeName)
+
+# Connection-level existence checks
+
+proc tableExists*(con: Connection, name: string, schema = "main"): bool =
+  ## Whether a table named `name` exists in `schema` (default `"main"`) of
+  ## `con`'s current database, matched case-insensitively. Runs a
+  ## parameterized catalog query, so it works on any connection — unlike the
+  ## `Catalog` overload, which is only valid inside a table-function bind
+  ## callback.
+  con.value(bool,
+    "SELECT count(*) > 0 FROM duckdb_tables() " &
+    "WHERE database_name = current_database() AND NOT internal " &
+    "AND lower(schema_name) = lower($schema) " &
+    "AND lower(table_name) = lower($name)",
+    (schema: schema, name: name))
+
+proc viewExists*(con: Connection, name: string, schema = "main"): bool =
+  ## Whether a view named `name` exists in `schema` (default `"main"`) of
+  ## `con`'s current database, matched case-insensitively. Runs a
+  ## parameterized catalog query, so it works on any connection — unlike the
+  ## `Catalog` overload, which is only valid inside a table-function bind
+  ## callback.
+  con.value(bool,
+    "SELECT count(*) > 0 FROM duckdb_views() " &
+    "WHERE database_name = current_database() AND NOT internal " &
+    "AND lower(schema_name) = lower($schema) " &
+    "AND lower(view_name) = lower($name)",
+    (schema: schema, name: name))

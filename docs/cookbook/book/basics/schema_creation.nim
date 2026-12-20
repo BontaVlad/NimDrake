@@ -87,13 +87,85 @@ nbText: """
 integers map the same way. `Option[T]` uses the same SQL type as `T` and
 allows NULL, but it does not add a `NOT NULL` constraint.
 
-`createTable` does not add keys, indexes, checks, or generated columns. Write
-the DDL directly when the table needs them.
+Add keys and column constraints with field pragmas (`primaryKey`, `notNull`,
+`unique`, `sqlDefault`, `sqlName`); see the next recipe. `createTable` does
+not add indexes, check constraints, or generated columns. Write the DDL
+directly when the table needs them.
 
 CAUTION: `orReplace = true` drops the existing table and its data before it
 creates the new one. Use `con.createTable("account", Account, orReplace = true)`
 only when losing the old rows is acceptable.
 
+## Add keys, constraints, and column names with pragmas
+
+Field pragmas shape the DDL that `createTable` emits and the column names
+that struct mapping matches:
+
+- `sqlName("full_name")` gives the column (or nested STRUCT member) a name
+  other than the Nim field name; `toSeq` and `rows` look it up by that name.
+- `primaryKey` makes one column the primary key; on several fields it becomes
+  a composite `PRIMARY KEY (a, b)` table constraint in field order.
+- `notNull` and `unique` add those column constraints.
+- `sqlDefault("current_timestamp")` adds a `DEFAULT` expression. The text is
+  spliced into the DDL as SQL, so pass only constant expressions you trust.
+
+DuckDB fills `created_at` when an `INSERT` omits the column, and inserting a
+duplicate primary key raises `OperationError`.
+"""
+
+nbCodeInBlock:
+  type User = object
+    id {.primaryKey.}: int64
+    fullName {.sqlName: "full_name".}: string
+    email {.notNull, unique.}: string
+    createdAt {.sqlDefault: "current_timestamp".}: Timestamp
+
+  let con = newDatabase().connect()
+  con.createTable("user", User)
+  echo con.execute("DESCRIBE user")
+
+  con.execute("""
+    INSERT INTO user (id, full_name, email)
+    VALUES (1, 'Ada', 'ada@example.test')
+  """)
+  try:
+    con.execute("""
+      INSERT INTO user (id, full_name, email)
+      VALUES (1, 'Ada Again', 'ada2@example.test')
+    """)
+  except OperationError as e:
+    echo e.msg
+
+  for user in con.execute("SELECT * FROM user").rows(User):
+    echo user.id, " ", user.fullName, " ", user.email,
+      " created=", user.createdAt
+
+nbText: """
+## Create a table once at startup
+
+Pass `ifNotExists = true` to `createTable` so a startup path can run every
+time without failing when the table already exists. Use
+`con.tableExists(name)` and `con.viewExists(name)` to check a connection's
+current database; both take an optional `schema` argument (default `"main"`).
+
+`orReplace = true` drops the existing table and its rows first. Do not pass
+both flags: `orReplace = true, ifNotExists = true` raises `ValueError`.
+"""
+
+nbCodeInBlock:
+  type Setting = object
+    key {.primaryKey.}: string
+    value: string
+
+  let con = newDatabase().connect()
+  con.createTable("setting", Setting, ifNotExists = true)
+  con.createTable("setting", Setting, ifNotExists = true)
+  con.execute("INSERT INTO setting VALUES ('theme', 'dark')")
+  echo "table exists: ", con.tableExists("setting")
+  echo "view exists: ", con.viewExists("setting")
+  echo con.execute("SELECT * FROM setting")
+
+nbText: """
 ## Map Nim types to SQL types
 
 Use `sqlTypeFor(T)` when you need the SQL type text; objects and tuples
@@ -204,9 +276,11 @@ A missing table raises `OperationError`. A table description owns a native
 handle, so keep it local to the inspection; do not cache it as a substitute
 for a migration version.
 
-To check whether a table exists from a connection, query
-`information_schema.tables`. The catalog helpers in `catalog.nim` (such as
-`tableExists`) only work inside a table-function bind callback.
+To check whether a table or view exists from a connection, call
+`con.tableExists(name, schema)` or `con.viewExists(name, schema)` as shown in
+the startup recipe above. The `Catalog` overloads in `catalog.nim` (such as
+`tableExists(catalog, schema, name)`) only work inside a table-function bind
+callback.
 
 ## Quote dynamic identifiers
 

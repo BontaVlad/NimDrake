@@ -18,7 +18,7 @@
 ## .. note:: `QResult[Streaming]` can be registered too, but it is consumed
 ##   (eagerly materialized) first, so it is a snapshot rather than a live view.
 import std/[tables, strformat, locks, macros, sets]
-import /[ffi, database, types, qresult, table_functions, query]
+import /[ffi, database, types, qresult, table_functions, query, seq_source]
 
 # ---------------------------------------------------------------------------
 # Kinds supported at bind time.
@@ -50,7 +50,7 @@ type
     makeFiller: FillerFactory
     makeProjectedFiller: ProjectedFillFactory
 
-  ScanRegistry = ref object
+  ScanRegistry = ref object of RootObj
     ## One per database (keyed by `rawDbHandle` in `extraDataRegistry`).
     ## Carries the registered name -> entry table shared by every connection
     ## on that database, plus the set of connections that already registered
@@ -71,6 +71,9 @@ proc legacyProjectedFiller(
   ## vectors reference only the requested positions.
   let makeLegacy = entry.makeFiller
   let columns = entry.columns
+  # Create the legacy filler once per scan: it owns the scan cursor, so a fresh
+  # filler per chunk would replay the first chunk forever.
+  let fullFiller = makeLegacy()
   result = proc(chunk: duckdb_data_chunk): int {.closure, gcsafe.} =
     var types = newSeq[duckdb_logical_type](columns.len)
     for i, column in columns:
@@ -79,7 +82,6 @@ proc legacyProjectedFiller(
       if types.len == 0: nil else: cast[ptr duckdb_logical_type](types[0].addr),
       types.len.idx_t)
     defer: duckdb_destroy_data_chunk(fullChunk.addr)
-    let fullFiller = makeLegacy()
     let n = fullFiller(fullChunk)
     for outputIndex, sourceIndex in projectedIds:
       duckdb_vector_reference_vector(
@@ -212,7 +214,7 @@ proc ensureRegistered(con: Connection): ScanRegistry =
       bindProc = scanBind,
       initProc = scanInit,
        mainProc = scanMain,
-       extraData = cast[ref RootObj](cast[pointer](result)),
+       extraData = result,
        projectionPushdown = true,
      )
     con.register(tf)
@@ -303,6 +305,15 @@ proc registerImpl*(con: Connection, name: string, source: var QResult[Streaming]
   ## move source)`.
   registerImpl(con, name, move source)
 
+proc registerSeqSourceImpl[T: object](
+    con: Connection, name: string, source: SeqSource[T]) =
+  ## Registers a snapshot of a `seq[T]` with projection-aware filling.
+  let s = source
+  registerEntry(con, name, s.columns, s.cardinality,
+    proc(): FillFn {.closure, gcsafe.} = s.newFiller,
+    proc(projectedIds: seq[int]): FillFn {.closure, gcsafe.} =
+      s.newProjectedFiller(projectedIds))
+
 # ---------------------------------------------------------------------------
 # register macro — deduce name from variable, overridable via `name=`
 # ---------------------------------------------------------------------------
@@ -320,8 +331,27 @@ macro register*(con: Connection, source: typed, name: static string = ""): untyp
   ##   conn.register(conn.execute("..."), name = "src")  # explicit
   let nm = if name.len > 0:
       name
-    elif source.kind == nnkIdent:
+    elif source.kind in {nnkIdent, nnkSym}:
       $source
     else:
       error("register: cannot deduce a name from this expression; pass name= explicitly", source)
+
+  # `seq[T]` where `T` is a plain object: build a snapshot `SeqSource` over
+  # `T`'s fields. Other sources keep the existing `TableSource` path.
+  let srcTy = source.getTypeInst
+  if srcTy.kind == nnkBracketExpr and srcTy.len == 2 and
+      srcTy[0].kind in {nnkSym, nnkIdent} and srcTy[0].strVal == "seq":
+    let elemTy = newCall(bindSym"typeof",
+      newTree(nnkBracketExpr, source, newLit 0))
+    let whenStmt = nnkWhenStmt.newTree(
+      nnkElifBranch.newTree(
+        newCall(bindSym"isSeqObjectElement", elemTy),
+        newStmtList(newCall(bindSym"registerSeqSourceImpl", con, newLit(nm),
+          newCall(bindSym"toSeqSource", source)))),
+      nnkElse.newTree(newStmtList(
+        newCall(bindSym"registerImpl", con, newLit(nm), source))))
+    return whenStmt
+  if srcTy.kind == nnkBracketExpr and srcTy.len == 2 and
+      srcTy[0].kind in {nnkSym, nnkIdent} and srcTy[0].strVal == "SeqSource":
+    return newCall(bindSym"registerSeqSourceImpl", con, newLit(nm), source)
   result = newCall(bindSym"registerImpl", con, newLit(nm), source)

@@ -178,3 +178,42 @@ suite "appendRows object columns match by name":
       "SELECT meta.city FROM nested_by_name").scalar(DuckType.Varchar) == "Paris"
     check con.execute(
       "SELECT meta.zip FROM nested_by_name").scalar(DuckType.Integer) == 75001'i32
+
+  test "sqlName fields match SQL-created columns in another order":
+    type
+      RenamedRow = object
+        id: int64
+        fullName {.sqlName: "full_name".}: string
+    let con = newDatabase().connect()
+    con.execute("CREATE TABLE renamed_rows (full_name VARCHAR, id BIGINT)")
+    con.appendRows("renamed_rows", @[
+      RenamedRow(id: 1, fullName: "ann"),
+      RenamedRow(id: 2, fullName: "bob"),
+    ])
+    check con.execute(
+      "SELECT id FROM renamed_rows WHERE full_name = 'ann'").scalar(
+        DuckType.BigInt) == 1'i64
+    check con.execute(
+      "SELECT full_name FROM renamed_rows WHERE id = 2").scalar(
+        DuckType.Varchar) == "bob"
+    check con.execute("SELECT count(*) FROM renamed_rows").scalar(
+      DuckType.BigInt) == 2'i64
+
+  test "sqlName createTable, appendRows and toSeq round trip":
+    type
+      RenamedRow = object
+        id: int64
+        fullName {.sqlName: "full_name".}: string
+    let con = newDatabase().connect()
+    con.createTable("renamed_rt", RenamedRow)
+    let input = @[
+      RenamedRow(id: 10, fullName: "zoe"),
+      RenamedRow(id: 11, fullName: "max"),
+    ]
+    con.appendRows("renamed_rt", input)
+    check con.execute(
+      "SELECT full_name FROM renamed_rt WHERE id = 10").scalar(
+        DuckType.Varchar) == "zoe"
+    let decoded = con.execute(
+      "SELECT * FROM renamed_rt ORDER BY id").toSeq(RenamedRow)
+    check decoded == input

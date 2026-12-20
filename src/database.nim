@@ -147,3 +147,16 @@ proc interrupt*(con: Connection) {.inline.} =
   ## Interrupt all pending operations on this connection.
 
   duckdbInterrupt(con.p.handle)
+
+template withConnection*(db: Database, name, body) =
+  ## Opens a connection to `db`, binds it to `name`, and runs `body`. The
+  ## connection is disconnected when the block exits, normally or by an
+  ## exception. Intended for thread workers, which should each open their own
+  ## connection:
+  ##
+  ## .. code-block:: nim
+  ##   db.withConnection(con):
+  ##     echo con.execute("SELECT 42")
+  block:
+    let name = db.connect()
+    body

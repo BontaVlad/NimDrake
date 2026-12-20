@@ -111,6 +111,42 @@ nbCodeInBlock:
     echo article.id, ": ", article.title, " (", article.views, " views)"
 
 nbText: """
+## Get typed rows directly
+
+Add the row type as a second argument to `query` to get a `seq[T]` back
+instead of a `QResult`. The columns are decoded with the same rules as
+`toSeq(T)`, including `Option[T]` for nullable columns.
+"""
+
+nbCodeInBlock:
+  type Article = object
+    id: int32
+    title: string
+    views: int32
+
+  let con = newDatabase().connect()
+  con.execute("CREATE TABLE article (id INTEGER, title VARCHAR, views INTEGER)")
+  con.execute("""
+    INSERT INTO article VALUES
+      (1, 'Intro', 10),
+      (2, 'Deep dive', 3),
+      (3, 'Intro II', 30)
+  """)
+
+  let articles = query(con, Article):
+    select article(id, title, views)
+    orderby id
+
+  echo "rows: ", articles.len
+  for article in articles:
+    echo article.id, ": ", article.title, " (", article.views, " views)"
+
+nbText: """
+`query(con):` without a type still returns the materialized `QResult`, so
+existing code is unchanged.
+"""
+
+nbText: """
 ## Insert, update and delete
 
 DML works the same way. The result's `rowsChanged` reports how many rows were

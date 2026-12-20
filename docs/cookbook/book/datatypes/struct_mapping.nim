@@ -36,6 +36,60 @@ nbCodeInBlock:
     echo user.name, " is ", user.age
 
 nbText: """
+## Match a renamed column with sqlName
+
+The `sqlName` pragma tells struct mapping which column to read for a field;
+`createTable` emits the same name for the column. It works for top-level
+columns and for nested STRUCT members, and the lookup still falls back to a
+case-insensitive match.
+"""
+
+nbCodeInBlock:
+  type Person = object
+    fullName {.sqlName: "full_name".}: string
+    homeCity {.sqlName: "home_city".}: string
+
+  let con = newDatabase().connect()
+  con.createTable("person", Person)
+  con.execute("INSERT INTO person VALUES ('Ada', 'London')")
+  for person in con.execute(
+      "SELECT full_name, home_city FROM person").rows(Person):
+    echo person.fullName, " ", person.homeCity
+
+nbText: """
+## Read rows as tuples
+
+When you only need a few columns in order, decode rows into a tuple instead
+of an object. Tuple elements match result columns by position, and the column
+count must equal the tuple's arity (otherwise `ValueError`). Elements decode
+like object fields, so `Option`, `seq`, nested objects, `DecimalType`, and
+`Table` all work.
+"""
+
+nbCodeInBlock:
+  type Address = object
+    city: string
+  type PersonRow = tuple[id: int64, nick: Option[string]]
+
+  let con = newDatabase().connect()
+  for (id, name) in con.execute("""
+    SELECT 1::BIGINT AS id, 'Ada' AS name
+    UNION ALL
+    SELECT 2::BIGINT, 'Linus'
+    ORDER BY id
+  """).rows((int64, string)):
+    echo id, " ", name
+
+  let full = con.execute("""
+    SELECT 3::BIGINT AS id, {'city': 'Paris'} AS address,
+      12.50::DECIMAL(10, 2) AS price
+  """).toSeq((int64, Address, DecimalType))
+  echo full[0][0], " ", full[0][1].city, " ", full[0][2]
+
+  let named = con.execute("SELECT 4::BIGINT, NULL::VARCHAR").toSeq(PersonRow)
+  echo named[0].id, " nickname present: ", named[0].nick.isSome
+
+nbText: """
 ## Iterate over rows lazily
 
 `rows(T)` decodes one row at a time instead of building a sequence. It works

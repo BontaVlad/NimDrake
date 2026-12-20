@@ -66,59 +66,14 @@ proc register*(con: Connection, fun: ScalarFunction) =
     fmt"Failed to register function '{fun.name}'",
   )
 
-macro registerScalar*(con: typed, procSym: typed): untyped =
-  ## Register a Nim proc as a DuckDB scalar UDF.
-  ##
-  ## Usage:
-  ##   proc doubleValue(a, b: int64): int64 = a * b
-  ##   conn.registerScalar(doubleValue)
-  ##   conn.execute("SELECT doubleValue(i, i) FROM range(3) t(i)")
-  ##
-  ## The user proc is a normal, callable, unit-testable Nim proc. The macro
-  ## introspects its param/return types, emits a `{.cdecl.}` DuckDB wrapper
-  ## bound to compile-time-dispatched `Vector[kt]` views, builds the
-  ## `ScalarFunction`, and registers it against `con`.
-  ##
-  ## NULL contract: by default, SQL null-propagating. If ANY input cell is NULL
-  ## the body is NOT called and the output cell is NULL. To handle NULLs
-  ## yourself, use `Option[T]` parameters and/or an `Option[T]` return type:
-  ##
-  ## - An `Option[T]` parameter receives `none(T)` for a NULL cell and
-  ##   `some(value)` otherwise. When at least one parameter is `Option[T]`,
-  ##   DuckDB special handling is enabled so NULLs reach the wrapper. Plain
-  ##   (non-Option) parameters still propagate: if one of them is NULL the body
-  ##   is not called and the output is NULL.
-  ## - An `Option[T]` return type writes NULL when the proc returns `none`, and
-  ##   the unwrapped value when it returns `some(v)`.
-  ##
-  ## Example:
-  ##   import std/options
-  ##   proc coalesceLabel(s: Option[string]): string =
-  ##     if s.isSome: s.get else: "missing"
-  ##   proc safeDiv(a, b: int64): Option[float64] =
-  ##     if b == 0: none(float64) else: some(a.float64 / b.float64)
-  ##
-  ## Type contract: param/return types must be supported by `duckTypeDotExpr`
-  ## (bool, ints, uints, floats, string, ``seq[byte]``, Timestamp/DateTime, Time,
-  ## TimeInterval, Int128, UInt128, Uuid). `Option[T]` wraps the same scalar
-  ## types; nested `Option` and unsupported element types are rejected at
-  ## compile time. Decimal/Enum/complex kinds are rejected at compile time.
-  ## Zero-param procs are allowed (constant function).
-  ##
-  ## Exception contract: if the body raises, the wrapper calls
-  ## `duckdb_scalar_function_set_error` with `currentExceptionMsg()` and aborts.
-  let procDef = procSym.getImpl
-  if procDef.kind != nnkProcDef:
-    error("registerScalar expects a proc; got " & $procDef.kind, procSym)
-  if procDef[2].kind != nnkEmpty:        # generic params
-    error("registerScalar procs cannot be generic.", procSym)
-
-  let formalParams = procDef[3]
-  let nameStr = procSym.strVal
-
+proc registerScalarImpl(con: NimNode, nameStr: string, callable: NimNode,
+                        formalParams: NimNode): NimNode =
+  ## Shared code generator for the scalar UDF entry points. Builds the cdecl
+  ## wrapper around `callable` (a proc symbol or lambda expression), creates
+  ## the DuckDB scalar function named `nameStr`, and registers it on `con`.
   # return type
   if formalParams[0].kind == nnkEmpty:
-    error("registerScalar proc must have a non-void return type.", procSym)
+    error("registerScalar proc must have a non-void return type.", formalParams[0])
   let retTypeNode = getTypeInst(formalParams[0])
   var retKt: NimNode
   var retIsOption = false
@@ -259,7 +214,7 @@ macro registerScalar*(con: typed, procSym: typed): untyped =
     tryBody.add(stmt)
   if retIsOption:
     let resSym = genSym(nskLet, "res")
-    tryBody.add(newLetStmt(resSym, newCall(procSym, callArgs)))
+    tryBody.add(newLetStmt(resSym, newCall(callable, callArgs)))
     let writeSome = nnkAsgn.newTree(
       nnkBracketExpr.newTree(outVecSym, iSym),
       newCall(newDotExpr(resSym, bindSym"get")))
@@ -272,7 +227,7 @@ macro registerScalar*(con: typed, procSym: typed): untyped =
   else:
     let write = nnkAsgn.newTree(
       nnkBracketExpr.newTree(outVecSym, iSym),
-      newCall(procSym, callArgs))
+      newCall(callable, callArgs))
     tryBody.add(write)
 
   let excBody = newStmtList(
@@ -339,3 +294,85 @@ macro registerScalar*(con: typed, procSym: typed): untyped =
     newCall(bindSym"register", con, fSym))
 
   result = newStmtList(wrapperProc, buildStmts)
+
+macro registerScalar*(con: typed, procSym: typed): untyped =
+  ## Register a Nim proc as a DuckDB scalar UDF under the proc's own name.
+  ##
+  ## Usage:
+  ##   proc doubleValue(a, b: int64): int64 = a * b
+  ##   conn.registerScalar(doubleValue)
+  ##   conn.execute("SELECT doubleValue(i, i) FROM range(3) t(i)")
+  ##
+  ## The user proc is a normal, callable, unit-testable Nim proc. The macro
+  ## introspects its param/return types, emits a `{.cdecl.}` DuckDB wrapper
+  ## bound to compile-time-dispatched `Vector[kt]` views, builds the
+  ## `ScalarFunction`, and registers it against `con`.
+  ##
+  ## NULL contract: by default, SQL null-propagating. If ANY input cell is NULL
+  ## the body is NOT called and the output cell is NULL. To handle NULLs
+  ## yourself, use `Option[T]` parameters and/or an `Option[T]` return type:
+  ##
+  ## - An `Option[T]` parameter receives `none(T)` for a NULL cell and
+  ##   `some(value)` otherwise. When at least one parameter is `Option[T]`,
+  ##   DuckDB special handling is enabled so NULLs reach the wrapper. Plain
+  ##   (non-Option) parameters still propagate: if one of them is NULL the body
+  ##   is not called and the output is NULL.
+  ## - An `Option[T]` return type writes NULL when the proc returns `none`, and
+  ##   the unwrapped value when it returns `some(v)`.
+  ##
+  ## Example:
+  ##   import std/options
+  ##   proc coalesceLabel(s: Option[string]): string =
+  ##     if s.isSome: s.get else: "missing"
+  ##   proc safeDiv(a, b: int64): Option[float64] =
+  ##     if b == 0: none(float64) else: some(a.float64 / b.float64)
+  ##
+  ## Type contract: param/return types must be supported by `duckTypeDotExpr`
+  ## (bool, ints, uints, floats, string, ``seq[byte]``, Timestamp/DateTime, Time,
+  ## TimeInterval, Int128, UInt128, Uuid). `Option[T]` wraps the same scalar
+  ## types; nested `Option` and unsupported element types are rejected at
+  ## compile time. Decimal/Enum/complex kinds are rejected at compile time.
+  ## Zero-param procs are allowed (constant function).
+  ##
+  ## Exception contract: if the body raises, the wrapper calls
+  ## `duckdb_scalar_function_set_error` with `currentExceptionMsg()` and aborts.
+  let procDef = procSym.getImpl
+  if procDef.kind != nnkProcDef:
+    error("registerScalar expects a proc; got " & $procDef.kind, procSym)
+  if procDef[2].kind != nnkEmpty:        # generic params
+    error("registerScalar procs cannot be generic.", procSym)
+  result = registerScalarImpl(con, procSym.strVal, procSym, procDef[3])
+
+macro registerScalar*(con: typed, name: static string, callable: typed): untyped =
+  ## Register a Nim proc or lambda as a DuckDB scalar UDF under the SQL name
+  ## `name`.
+  ##
+  ##   conn.registerScalar("tax", proc(x: float64): float64 = x * 1.2)
+  ##   conn.registerScalar("tax", priceWithTax)   # proc symbol, renamed
+  ##
+  ## `callable` is either a proc symbol (registered under `name` instead of the
+  ## proc's own name) or a non-capturing lambda expression with explicit
+  ## parameter and return types. Parameter/return type rules, NULL handling and
+  ## the `Option[T]` contract are identical to `registerScalar(con, procSym)`;
+  ## the lambda is called directly from the DuckDB callback, so it cannot
+  ## capture enclosing local variables.
+  var formalParams: NimNode
+  case callable.kind
+  of nnkSym:
+    let procDef = callable.getImpl
+    if procDef.kind != nnkProcDef:
+      error("registerScalar expects a proc symbol or lambda; got " &
+        $procDef.kind, callable)
+    if procDef[2].kind != nnkEmpty:
+      error("registerScalar procs cannot be generic.", callable)
+    formalParams = procDef[3]
+  of nnkLambda:
+    if callable[2].kind != nnkEmpty:
+      error("registerScalar lambdas cannot be generic.", callable)
+    formalParams = callable[3]
+  else:
+    error("registerScalar expects a proc symbol or lambda; got " &
+      $callable.kind, callable)
+  if name.len == 0:
+    error("registerScalar: SQL function name cannot be empty", callable)
+  result = registerScalarImpl(con, name, callable, formalParams)
