@@ -31,6 +31,27 @@ nbCodeInBlock:
   echo con.execute("SELECT multiply(3::BIGINT, 7::BIGINT) AS result")
 
 nbText: """
+## Write a scalar inline under a SQL name
+
+For one-off logic, pass a lambda and choose the SQL name. A lambda works the
+same way as a named proc, including NULL propagation and `Option` handling.
+"""
+
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  con.registerScalar("tax", proc(price: float64): float64 = price * 1.2)
+
+  echo con.execute("""
+    SELECT tax(100.0) AS with_tax, tax(15.0) AS small_tax
+  """)
+
+nbText: """
+A named proc can also be registered under a different SQL name:
+`con.registerScalar("tax", priceWithTax)`. The Nim proc keeps its own name for
+direct calls.
+"""
+
+nbText: """
 ## Work with strings and mixed types
 
 Parameters and the return type can mix freely as long as each type maps to a
@@ -122,12 +143,53 @@ nbCodeInBlock:
   """)
 
 nbText: """
-## Write an aggregate function
+## Build an aggregate from a state type
 
-An aggregate is four small procs over a state object: `init` sets the initial
-state, `update` folds in one value, `combine` merges two states, and
-`finalize` produces the result. Register them under one name with
-`registerAggregate`.
+An aggregate is four small procs over a state object. Define the procs with the
+conventional names `init`, `update`, `combine`, and `finalize` for your state
+type, then pass the state type to `registerAggregate`. The overload whose first
+parameter matches the state type is selected, so several state types can use
+the same four names in one module.
+"""
+
+nbCode:
+  type MeanState = object
+    total: float64
+    count: int64
+
+  proc init(s: var MeanState) =
+    s.total = 0
+    s.count = 0
+
+  proc update(s: var MeanState, val: int64) =
+    s.total += val.float64
+    inc s.count
+
+  proc combine(dest: var MeanState, src: MeanState) =
+    dest.total += src.total
+    dest.count += src.count
+
+  proc finalize(s: MeanState): float64 =
+    if s.count == 0: 0.0 else: s.total / s.count.float64
+
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  con.registerAggregate("my_avg", MeanState)
+
+  echo con.execute("""
+    SELECT (i % 2)::INTEGER AS group_id, my_avg(i) AS average
+    FROM range(1, 5) t(i)
+    GROUP BY group_id
+    ORDER BY group_id
+  """)
+
+nbText: """
+## Write an aggregate function with explicit procs (full control)
+
+Passing the four procs explicitly is the full-control variant: use it when the
+callbacks have other names, or when you need an optional `destroy` proc.
+`init` sets the initial state, `update` folds in one value, `combine` merges
+two states, and `finalize` produces the result.
 """
 
 nbCode:

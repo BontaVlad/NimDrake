@@ -289,10 +289,9 @@ proc genBuildBlock(con: NimNode, name: string, argKts: seq[NimNode],
 # registerAggregate — single macro, auto-detects tier from update signature
 # ---------------------------------------------------------------------------
 
-macro registerAggregate*(con: typed,
-                         name: static[string],
-                         initProc, updateProc, combineProc, finalizeProc: typed,
-                         destroy: untyped = nil): untyped =
+proc buildAggregate(con: NimNode, name: string,
+                    initProc, updateProc, combineProc, finalizeProc,
+                    destroy: NimNode): NimNode =
   ## Register a Nim aggregate UDF. Auto-detects tier from the update proc's
   ## first parameter: `var S` → Tier A (per-row), `States[S]` → Tier B
   ## (vectorized). Auto-detects special NULL handling from `Option[T]` args.
@@ -691,3 +690,103 @@ macro registerAggregate*(con: typed,
     for va in vecArgs: argKts.add(va.kt)
     result.add genBuildBlock(con, name, argKts, retKt,
       g, gi, gu, gc, gf, gd, hasDestroy, false)
+
+macro registerAggregate*(con: typed,
+                         name: static[string],
+                         initProc, updateProc, combineProc, finalizeProc: typed,
+                         destroy: untyped = nil): untyped =
+  ## Register a Nim aggregate UDF. Auto-detects tier from the update proc's
+  ## first parameter: `var S` → Tier A (per-row), `States[S]` → Tier B
+  ## (vectorized). Auto-detects special NULL handling from `Option[T]` args.
+  ##
+  ## This explicit form takes the four callbacks (and an optional destroy
+  ## proc) by name:
+  ##
+  ##   conn.registerAggregate("my_sum", sumInit, sumUpdate, sumCombine, sumFinalize)
+  result = buildAggregate(con, name, initProc, updateProc, combineProc,
+                          finalizeProc, destroy)
+
+proc unwrapStateParamType(t: NimNode): NimNode =
+  result = t
+  while result.kind in {nnkVarTy, nnkRefTy}:
+    result = result[0]
+
+proc unwrapStateTypeDesc(n: NimNode): NimNode =
+  result = n
+  while result.kind == nnkBracketExpr and result.len == 2 and
+      result[0].kind == nnkSym and result[0].strVal == "typeDesc":
+    result = result[1]
+
+proc selectStateProc(cands: NimNode, stateTy: NimNode, label, expected: string): NimNode =
+  ## Picks the unique overload among `cands` whose first parameter is the
+  ## aggregate state type `stateTy`, or raises a compile-time error.
+  var list: seq[NimNode] = @[]
+  case cands.kind
+  of nnkSym, nnkIdent:
+    list.add cands
+  of nnkClosedSymChoice, nnkOpenSymChoice:
+    for c in cands:
+      if c.kind in {nnkSym, nnkIdent}:
+        list.add c
+  else:
+    error("registerAggregate: '" & label & "' must be a proc name; got " &
+      $cands.kind, cands)
+
+  var matches: seq[NimNode] = @[]
+  for c in list:
+    let impl = c.getImpl
+    if impl.kind notin {nnkProcDef, nnkFuncDef}:
+      continue
+    let fp = impl[3]
+    if fp.len < 2:
+      continue
+    let firstParam = fp[1]
+    if firstParam.len < 3:
+      continue
+    let pty = unwrapStateParamType(firstParam[^2])
+    if sameType(stateTy, pty):
+      matches.add c
+
+  if matches.len == 0:
+    error("registerAggregate: no '" & label & "' proc found for state type " &
+      repr(stateTy) & " (expected " & expected & ")", cands)
+  if matches.len > 1:
+    error("registerAggregate: ambiguous '" & label & "' overloads for state type " &
+      repr(stateTy) & " (" & $matches.len & " match)", cands)
+  result = matches[0]
+
+macro registerAggregateByType(con: typed, name: static[string], state: typed,
+                              initP, updateP, combineP, finalizeP: typed): untyped =
+  ## Internal bridge: receives the caller-scope `init`/`update`/`combine`/
+  ## `finalize` identifiers resolved at the call site and picks the overload
+  ## matching `state`.
+  let stateTy = unwrapStateTypeDesc(getTypeInst(state))
+  let initSym = selectStateProc(initP, stateTy, "init", "proc init(s: var S)")
+  let updateSym = selectStateProc(updateP, stateTy, "update",
+    "proc update(s: var S, value: ...)")
+  let combineSym = selectStateProc(combineP, stateTy, "combine",
+    "proc combine(dst: var S, src: S)")
+  let finalizeSym = selectStateProc(finalizeP, stateTy, "finalize",
+    "proc finalize(s: S): R")
+  result = buildAggregate(con, name, initSym, updateSym, combineSym,
+                          finalizeSym, newEmptyNode())
+
+macro registerAggregate*(con: typed, name: static[string], stateType: typed): untyped =
+  ## Register a Nim aggregate UDF from a state type and the conventional
+  ## callback names in the caller's scope:
+  ##
+  ## - `proc init(s: var S)`
+  ## - `proc update(s: var S, value: ...)`
+  ## - `proc combine(dst: var S, src: S)`
+  ## - `proc finalize(s: S): R` (or `Option[R]`)
+  ##
+  ## Overloaded names are resolved by their first parameter: the overload
+  ## whose state type matches `stateType` is selected, so several aggregate
+  ## state types can define `init`/`update`/`combine`/`finalize` in one module.
+  ##
+  ##   conn.registerAggregate("my_avg", AvgState)
+  ##
+  ## The callbacks are the same per-row (Tier A) procs accepted by the explicit
+  ## `registerAggregate(con, name, init, update, combine, finalize)` form.
+  result = newCall(bindSym"registerAggregateByType", con, newLit(name),
+    stateType, ident"init", ident"update", ident"combine", ident"finalize")

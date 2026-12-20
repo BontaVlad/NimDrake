@@ -35,7 +35,8 @@ nbText: """
 
 A single connection is thread-safe but serializes queries, so do not share
 one between threads. Open the `Database` once, pass it to each thread, and
-call `connect()` inside the thread.
+open a connection inside the thread with `withConnection`, which closes it
+when the block ends.
 """
 
 nbCodeInBlock:
@@ -51,11 +52,11 @@ nbCodeInBlock:
   """)
 
   proc worker(args: tuple[db: Database, id: int]) {.thread.} =
-    let conn = args.db.connect()
-    let a = args.id * 10
-    let b = args.id * 20
-    conn.execute("INSERT INTO results VALUES (?, ?, ?, ?)",
-      (args.id.int32, a.int32, b.int32, (a + b).int32))
+    args.db.withConnection(conn):
+      let a = args.id * 10
+      let b = args.id * 20
+      conn.execute("INSERT INTO results VALUES (?, ?, ?, ?)",
+        (args.id.int32, a.int32, b.int32, (a + b).int32))
 
   var threads = newSeq[Thread[tuple[db: Database, id: int]]](4)
   for i in 0 ..< 4:

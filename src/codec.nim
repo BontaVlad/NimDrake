@@ -58,6 +58,14 @@ proc fromUHugeInt*(val: duckdb_uhugeint): UInt128 {.inline.} =
 # Timestamp ↔ duckdb_timestamp
 # ---------------------------------------------------------------------------
 
+proc requireInitialized*(dt: DateTime, context: string) {.inline.} =
+  ## Raises `ValueError` with `context` when `dt` is an uninitialized
+  ## `DateTime` (for example a default-constructed `DateTime` or `Timestamp`
+  ## field). `Timestamp` is a distinct `DateTime`, so pass `DateTime(val)` for
+  ## it. Callers share this single `isInitialized` check across all write paths.
+  if not dt.isInitialized:
+    raise newException(ValueError, context)
+
 proc fromTimestamp*(val: int64): Timestamp {.inline.} =
   ## Decodes `val` microseconds since the Unix epoch into a `Timestamp`.
   let (seconds, microseconds) = divMod(val, 1_000_000)
@@ -70,6 +78,9 @@ proc fromTimestamp*(val: duckdb_timestamp): Timestamp {.inline.} =
 
 proc toTimestamp*(val: Timestamp): duckdb_timestamp {.inline.} =
   ## Encodes a `Timestamp` as `duckdb_timestamp` microseconds since the epoch.
+  ## Raises `ValueError` for an uninitialized `Timestamp`.
+  requireInitialized(DateTime(val),
+    "cannot convert an uninitialized DateTime/Timestamp value to a timestamp")
   let t = val.toTime
   duckdb_timestamp(micros: t.toUnix * 1_000_000 + (t.nanosecond div 1_000))
 
@@ -79,6 +90,9 @@ proc toTimestamp*(val: Timestamp): duckdb_timestamp {.inline.} =
 
 proc toDatetime*(val: DateTime): duckdb_date {.inline.} =
   ## Encodes a `DateTime` as a DuckDB `duckdb_date` (whole days since epoch).
+  ## Raises `ValueError` for an uninitialized `DateTime`.
+  requireInitialized(val,
+    "cannot convert an uninitialized DateTime/Timestamp value to a date")
   let
     timeInfo = val.inZone(utc())
     days = floorDiv(timeInfo.toTime.toUnix, 86_400)
@@ -285,16 +299,25 @@ proc formatDuckDecimal*(raw: Int128, scale: int8): string =
 
 proc toDuckTimestampS*(val: DateTime): int64 {.inline.} =
   ## Encodes `val` as a COUNT-based DuckDB `TIMESTAMP_S` (seconds since epoch).
+  ## Raises `ValueError` for an uninitialized `DateTime`.
+  requireInitialized(val,
+    "cannot encode an uninitialized DateTime/Timestamp value as TIMESTAMP_S")
   let t = val.inZone(utc()).toTime
   t.toUnix
 
 proc toDuckTimestampMs*(val: DateTime): int64 {.inline.} =
   ## Encodes `val` as a COUNT-based DuckDB `TIMESTAMP_MS` (milliseconds since epoch).
+  ## Raises `ValueError` for an uninitialized `DateTime`.
+  requireInitialized(val,
+    "cannot encode an uninitialized DateTime/Timestamp value as TIMESTAMP_MS")
   let t = val.inZone(utc()).toTime
   t.toUnix * 1000 + (t.nanosecond div 1_000_000)
 
 proc toDuckTimestampNs*(val: DateTime): int64 {.inline.} =
   ## Encodes `val` as a COUNT-based DuckDB `TIMESTAMP_NS` (nanoseconds since epoch).
+  ## Raises `ValueError` for an uninitialized `DateTime`.
+  requireInitialized(val,
+    "cannot encode an uninitialized DateTime/Timestamp value as TIMESTAMP_NS")
   let t = val.inZone(utc()).toTime
   t.toUnix * 1_000_000_000 + t.nanosecond
 

@@ -26,8 +26,9 @@
 ## .. note:: A `Statement`, `PendingQueryResult`, and `Appender` each own a
 ##   DuckDB handle and must never outlive their `Connection`. Copying an
 ##   `Appender` is a compile error.
-import std/[strformat, strutils, enumerate, times, options, json, tables, macros]
-import /[ffi, types, database, qresult, codec, complex, catalog, exceptions]
+import std/[strformat, strutils, times, options, json, tables, macros]
+import /[ffi, types, database, qresult, codec, complex, catalog, exceptions,
+    field_pragmas]
 
 runnableExamples:
   import std/sequtils
@@ -244,12 +245,22 @@ template bindVal*(statement: Statement, i: int, val: UInt128): DuckState =
 
 template bindVal*(statement: Statement, i: int, val: Timestamp): DuckState =
   ## Binds a Timestamp value to the prepared statement at the specified index.
-  duckdb_bind_timestamp(statement, i.idx_t, val.toTimestamp)
+  ## Raises `ValueError` for an uninitialized `Timestamp`.
+  block:
+    let v = val
+    requireInitialized(DateTime(v),
+      "bindVal: cannot bind an uninitialized DateTime/Timestamp value")
+    duckdb_bind_timestamp(statement, i.idx_t, v.toTimestamp)
 
 template bindVal*(statement: Statement, i: int, val: DateTime): DuckState =
   ## Binds a Datetime value to the prepared statement at the specified index
-  ## as a TIMESTAMP (time-of-day preserved).
-  duckdb_bind_timestamp(statement, i.idx_t, Timestamp(val).toTimestamp)
+  ## as a TIMESTAMP (time-of-day preserved). Raises `ValueError` for an
+  ## uninitialized `DateTime`.
+  block:
+    let v = val
+    requireInitialized(v,
+      "bindVal: cannot bind an uninitialized DateTime/Timestamp value")
+    duckdb_bind_timestamp(statement, i.idx_t, Timestamp(v).toTimestamp)
 
 template bindVal*(statement: Statement, i: int, val: Time): DuckState =
   ## Binds a Time value to the prepared statement at the specified index.
@@ -420,14 +431,24 @@ template append*(appender: Appender, val: UInt128): untyped =
     appender, "Failed to append UInt128 value: " & $val)
 
 template append*(appender: Appender, val: Timestamp): untyped =
-  ## Appends a Timestamp value to the appender.
-  checkAppender(duckdb_append_timestamp(appender, val.toTimestamp),
-    appender, "Failed to append Timestamp value: " & $val)
+  ## Appends a Timestamp value to the appender. Raises `ValueError` for an
+  ## uninitialized `Timestamp`.
+  block:
+    let v = val
+    requireInitialized(DateTime(v),
+      "append: cannot append an uninitialized DateTime/Timestamp value")
+    checkAppender(duckdb_append_timestamp(appender, v.toTimestamp),
+      appender, "Failed to append Timestamp value: " & $v)
 
 template append*(appender: Appender, val: DateTime): untyped =
-  ## Appends a DateTime value to the appender as a timestamp.
-  checkAppender(duckdb_append_timestamp(appender, Timestamp(val).toTimestamp),
-    appender, "Failed to append DateTime value: " & $val)
+  ## Appends a DateTime value to the appender as a timestamp. Raises
+  ## `ValueError` for an uninitialized `DateTime`.
+  block:
+    let v = val
+    requireInitialized(v,
+      "append: cannot append an uninitialized DateTime/Timestamp value")
+    checkAppender(duckdb_append_timestamp(appender, Timestamp(v).toTimestamp),
+      appender, "Failed to append DateTime value: " & $v)
 
 template append*(appender: Appender, val: Time): untyped =
   ## Appends a Time value to the appender.
@@ -519,16 +540,80 @@ template append*[T](appender: var Appender, val: Option[T]) =
 # execute — streaming (default)
 # ---------------------------------------------------------------------------
 
+proc bindArguments[T: Values](statement: Statement, args: T) =
+  ## Binds tuple/object `args` to the placeholders of `statement`.
+  ##
+  ## Positional statements (`?` or `$1`, whose parameter names are "1", "2",
+  ## …) keep positional binding: fields are bound in declaration order.
+  ## Named statements (`$name`) bind each parameter to the field with the same
+  ## name (exact match first, then case-insensitive). A missing field or an
+  ## unused field raises `ValueError`. The plan is resolved once per call.
+  var params: seq[Parameter]
+  var allPositional = true
+  for p in statement.parameters:
+    params.add p
+    if p.name != $p.idx:
+      allPositional = false
+  if allPositional:
+    var i = 0
+    for value in args.fields:
+      check(
+        bindVal(statement, i + 1, value),
+        "Failed to bind " & $value & "[" & $typedesc(value) & "]",
+      )
+      inc i
+    return
+
+  var fieldNames: seq[string]
+  for name, _ in fieldPairs(args):
+    fieldNames.add name
+
+  # paramField[pi] = index of the arg field bound to params[pi].
+  var paramField = newSeq[int](params.len)
+  var used = newSeq[bool](fieldNames.len)
+  for pi, p in params:
+    var found = -1
+    for fi, name in fieldNames:
+      if name == p.name:
+        if found >= 0:
+          raise newException(ValueError,
+            "ambiguous field '" & p.name & "' for SQL parameter $" & p.name)
+        found = fi
+    if found < 0:
+      for fi, name in fieldNames:
+        if cmpIgnoreCase(name, p.name) == 0:
+          if found >= 0:
+            raise newException(ValueError,
+              "ambiguous case-insensitive field for SQL parameter $" & p.name)
+          found = fi
+    if found < 0:
+      raise newException(ValueError,
+        "missing argument for SQL parameter $" & p.name)
+    paramField[pi] = found
+    used[found] = true
+  for fi, wasUsed in used:
+    if not wasUsed:
+      raise newException(ValueError,
+        "unused argument field '" & fieldNames[fi] & "'")
+
+  var fieldIndex = 0
+  for _, value in fieldPairs(args):
+    for pi in 0 ..< params.len:
+      if paramField[pi] == fieldIndex:
+        check(
+          bindVal(statement, params[pi].idx, value),
+          "Failed to bind " & $value & "[" & $typedesc(value) & "]",
+        )
+    inc fieldIndex
+
 proc executeStreaming*[T: Values](
     con: Connection, statement: Statement, args: T
 ): QResult[Streaming] {.discardable.} =
   ## Executes a prepared statement with provided arguments, returning a
-  ## streaming result.
-  for i, value in enumerate(args.fields):
-    check(
-      bindVal(statement, (i + 1), value),
-      "Failed to bind" & " " & $value & "[" & $typedesc(value) & "]",
-    )
+  ## streaming result. Positional placeholders (`?`, `$1`) bind `args` fields
+  ## by position; named placeholders (`$name`) bind by field name (exact then
+  ## case-insensitive; missing or unused fields raise `ValueError`).
+  bindArguments(statement, args)
   var raw: duckdb_result
   checkResult(duckdb_execute_prepared_streaming(statement, raw.addr),
     raw, "execute prepared streaming")
@@ -538,6 +623,15 @@ proc executeStreaming*[T: Values](
       "executeStreaming with prepared statement did not produce a streaming " &
       "result; use executeMaterialized for DML or non-streaming statements")
   result = newQResult(QResult[Streaming], raw)
+
+proc executeStreaming*[T: Values](
+    con: Connection, query: Query, args: T
+): QResult[Streaming] {.discardable.} =
+  ## Executes a query with arguments by preparing a statement, returning a
+  ## streaming result. Named placeholders (`$name`) bind by field name of
+  ## `args`; positional ones bind by position.
+  let statement = newStatement(con, query)
+  result = con.executeStreaming(statement, args)
 
 proc executeStreaming*(con: Connection, statement: Statement): QResult[Streaming] {.discardable.} =
   ## Executes a prepared statement, returning a streaming result.
@@ -599,11 +693,10 @@ proc executeMaterialized*[T: Values](
 ): QResult[Materialized] {.discardable.} =
   ## Executes a prepared statement with provided arguments, materializing
   ## results upfront. Suitable for DML statements and non-streaming queries.
-  for i, value in enumerate(args.fields):
-    check(
-      bindVal(statement, (i + 1), value),
-      "Failed to bind" & " " & $value & "[" & $typedesc(value) & "]",
-    )
+  ## Positional placeholders (`?`, `$1`) bind `args` fields by position;
+  ## named placeholders (`$name`) bind by field name (exact then
+  ## case-insensitive; missing or unused fields raise `ValueError`).
+  bindArguments(statement, args)
   var raw: duckdb_result
   checkResult(duckdb_execute_prepared(statement, raw.addr),
     raw, "executeMaterialized")
@@ -615,10 +708,15 @@ proc executeMaterialized*[T: Values](
   ## Executes a query with arguments by first preparing a statement,
   ## then materializing results upfront. Suitable for DML statements
   ## (``INSERT``, ``UPDATE``, ``DELETE``) and non-streaming queries.
+  ## Positional placeholders (`?`, `$1`) bind `args` fields by position;
+  ## named placeholders (`$name`) bind by field name of `args` (exact then
+  ## case-insensitive; missing or unused fields raise `ValueError`).
   ##
   ## .. code-block:: nim
   ##   conn.executeMaterialized(
   ##     "INSERT INTO t VALUES (?, ?, ?)", (1, "hello", 3.14))
+  ##   conn.executeMaterialized(
+  ##     "INSERT INTO t VALUES ($id, $name)", (id: 1, name: "hello"))
   let statement = newStatement(con, query)
   result = con.executeMaterialized(statement, args)
 
@@ -720,6 +818,34 @@ proc newAppender*(con: Connection, table: string): Appender =
     (`=destroy`(result); wasMoved(result)),
   )
 
+template withAppender*(con: Connection, table: string, name, body) =
+  ## Opens an appender on `table`, binds it to `name`, and runs `body`; the
+  ## appender is always closed (flushed) when the block exits.
+  ##
+  ## `close` flushes buffered rows, so if `body` raises, rows appended before
+  ## the exception are still written; the original exception is re-raised (a
+  ## close failure is ignored in that case so it cannot mask the body's
+  ## error). Wrap the block in `con.transaction:` when a partial batch must
+  ## roll back on failure.
+  block:
+    var name = con.newAppender(table)
+    # Failure is recorded in `except` rather than by a flag set after `body`,
+    # so the flag code stays reachable when `body` ends in `raise`/`return`
+    # and early exits (`return`/`break`) still close with errors reported.
+    var failed = false
+    try:
+      body
+    except CatchableError:
+      failed = true
+      try:
+        name.close()
+      except CatchableError:
+        discard
+      raise
+    finally:
+      if not failed:
+        name.close()
+
 proc newDataChunk*(appender: Appender): DataChunk =
   ## Builds an empty `DataChunk` mirroring the appender's target-table columns;
   ## populate it with the `qresult` chunk helpers to bulk-append whole chunks
@@ -768,32 +894,68 @@ proc appenderColumnTypes(appender: Appender): seq[LogicalType] =
   for column in columns(appender):
     result.add column.tpy
 
+proc checkUninitTemporal[T](value: T, table, fieldName: string) {.inline.} =
+  ## Raises `ValueError` naming the table and field for an uninitialized
+  ## `DateTime` or `Timestamp` field value, including `some` of an `Option`.
+  when T is Timestamp:
+    requireInitialized(DateTime(value),
+      "appendRows(\"" & table & "\"): field '" & fieldName &
+      "' has an uninitialized Timestamp; set it, or declare it " &
+      "Option[Timestamp] (none → NULL, or the column DEFAULT with {.sqlDefault.})")
+  elif T is DateTime:
+    requireInitialized(value,
+      "appendRows(\"" & table & "\"): field '" & fieldName &
+      "' has an uninitialized DateTime; set it, or declare it " &
+      "Option[DateTime] (none → NULL, or the column DEFAULT with {.sqlDefault.})")
+  elif T is Option:
+    if value.isSome:
+      checkUninitTemporal(value.get, table, fieldName)
+
+template appendRowFieldValue(appender: Appender, field: untyped,
+    targetTypes: untyped, index: untyped) =
+  ## Appends one field value. An `Option[T]` field marked `sqlDefault` emits
+  ## the column DEFAULT when it is `none` and appends `v` for `some(v)`; other
+  ## `Option` values go through `append(Option[T])` (NULL for `none`). The
+  ## pragma is resolved at compile time.
+  when typeof(field) is Option and hasCustomPragma(field, sqlDefault):
+    if field.isSome:
+      when fieldNeedsSchema(typeof(field.get())):
+        if index >= targetTypes.len:
+          raise newException(ValueError, "appendRows column count mismatch")
+        appender.append(toNimValue(field.get()), targetTypes[index])
+      else:
+        appender.append(field.get())
+    else:
+      appender.append()
+  elif fieldNeedsSchema(typeof(field)):
+    if index >= targetTypes.len:
+      raise newException(ValueError, "appendRows column count mismatch")
+    appender.append(toNimValue(field), targetTypes[index])
+  else:
+    appender.append(field)
+
 proc appendRowFields[T: Values](appender: var Appender, row: T,
-    targetTypes: seq[LogicalType]) =
+    targetTypes: seq[LogicalType], table: string) =
   ## Appends each field of `row` in order: scalars go through the direct typed
   ## appender overloads, nested fields convert with `toNimValue` and the
   ## target column's logical type. Used for positional tuple rows and for
   ## object rows whose field order matches the table columns.
   var index = 0
-  for value in row.fields:
-    when fieldNeedsSchema(typeof(value)):
-      if index >= targetTypes.len:
-        raise newException(ValueError, "appendRows column count mismatch")
-      appender.append(toNimValue(value), targetTypes[index])
-    else:
-      appender.append(value)
+  for name, value in fieldPairs(row):
+    checkUninitTemporal(value, table, name)
+    appendRowFieldValue(appender, value, targetTypes, index)
     inc index
 
 template appendRowField(appender: Appender, field: untyped,
-    targetTypes: untyped, column: untyped) =
+    targetTypes: untyped, column: untyped, table: untyped,
+    fieldName: static string) =
   ## Appends one object field for table column `column`.
-  when fieldNeedsSchema(typeof(field)):
-    appender.append(toNimValue(field), targetTypes[column])
-  else:
-    appender.append(field)
+  checkUninitTemporal(field, table, fieldName)
+  appendRowFieldValue(appender, field, targetTypes, column)
 
 macro appendObjectFieldByIndex(appender: typed, row: typed,
-    fieldIndex: typed, targetTypes: typed, column: typed): untyped =
+    fieldIndex: typed, targetTypes: typed, column: typed,
+    table: typed): untyped =
   ## Dispatches to field `fieldIndex` of the object `row` with a compile-time
   ## `case` over its fields, so the per-row path does no string lookup.
   let impl = row.getTypeInst.getTypeImpl
@@ -805,20 +967,23 @@ macro appendObjectFieldByIndex(appender: typed, row: typed,
   for defs in impl[2]:
     if defs.kind == nnkIdentDefs:
       for j in 0 ..< defs.len - 2:
-        let access = newDotExpr(row, defs[j])
+        var fieldIdent = defs[j]
+        while fieldIdent.kind in {nnkPragmaExpr, nnkPostfix}:
+          fieldIdent =
+            if fieldIdent.kind == nnkPragmaExpr: fieldIdent[0]
+            else: fieldIdent[1]
+        let access = newDotExpr(row, fieldIdent)
+        let fieldName =
+          if fieldIdent.kind in {nnkIdent, nnkSym}: fieldIdent.strVal
+          else: $fieldIdent
         caseStmt.add nnkOfBranch.newTree(newLit(index),
-          newCall(appendTpl, appender, access, targetTypes, column))
+          newCall(appendTpl, appender, access, targetTypes, column, table,
+            newLit(fieldName)))
         inc index
   caseStmt.add nnkElse.newTree(
     quote do:
       raise newException(ValueError, "appendRows: field index out of range"))
   result = caseStmt
-
-proc objectFieldNames(T: typedesc): seq[string] =
-  ## Names of `T`'s fields in declaration order.
-  var probe: T
-  for name, _ in fieldPairs(probe):
-    result.add name
 
 proc findColumnField(fieldNames: openArray[string], columnName,
     table: string): int =
@@ -855,12 +1020,13 @@ type
 proc prepareAppendPlan[T: Values](con: Connection, table: string,
     appender: Appender): AppendPlan =
   ## Validates and plans the field-to-column mapping once per call, before any
-  ## row is consumed. Object rows match columns by name; tuple rows stay
-  ## positional. Raises `ValueError` on an extra field or an ambiguous match.
+  ## row is consumed. Object rows match columns by name (a field's `sqlName`
+  ## pragma replaces its Nim field name); tuple rows stay positional. Raises
+  ## `ValueError` on an extra field or an ambiguous match.
   when rowNeedsSchema(T):
     result.targetTypes = appenderColumnTypes(appender)
   when T is object:
-    let fields = objectFieldNames(T)
+    let fields = fieldColumnNames(T)
     let td = newTableDescription(con, table)
     let nCols = td.columnCount
     result.columnFields = newSeq[int](nCols)
@@ -882,12 +1048,12 @@ proc prepareAppendPlan[T: Values](con: Connection, table: string,
     result.identity = true
 
 proc appendRowByPlan[T: Values](appender: var Appender, row: T,
-    plan: AppendPlan) =
+    plan: AppendPlan, table: string) =
   ## Appends one row according to the prepared plan. The identity fast path
   ## runs the original positional per-row code.
   when T is object:
     if plan.identity:
-      appendRowFields(appender, row, plan.targetTypes)
+      appendRowFields(appender, row, plan.targetTypes, table)
     else:
       for column in 0 ..< plan.columnFields.len:
         let fieldIndex = plan.columnFields[column]
@@ -895,29 +1061,36 @@ proc appendRowByPlan[T: Values](appender: var Appender, row: T,
           appender.append()   # column DEFAULT (NULL when none is declared)
         else:
           appendObjectFieldByIndex(appender, row, fieldIndex,
-            plan.targetTypes, column)
+            plan.targetTypes, column, table)
   else:
-    appendRowFields(appender, row, plan.targetTypes)
+    appendRowFields(appender, row, plan.targetTypes, table)
 
 proc appendRows*[T: Values](con: Connection, table: string, ent: openArray[T]) =
   ## Appends tuple or object rows from an `openArray`.
   ##
   ## Each row is consumed immediately through the typed appender overloads;
   ## the appender does not retain the caller's row storage. `Option` fields map
-  ## to values or NULL through `append(Option[T])`. `DecimalType` fields use
-  ## the direct decimal appender overload. Nested fields (`seq[T]`, objects,
-  ## tuples, `Table`/`OrderedTable`, and `Option` of them) are converted with
+  ## to values or NULL through `append(Option[T])`; a field marked with the
+  ## `sqlDefault` pragma whose type is `Option[T]` emits the column DEFAULT
+  ## when it is `none` and writes its value when it is `some(v)`. Without the
+  ## pragma, `none` still writes NULL. A non-`Option` field with `sqlDefault`
+  ## always writes its value. `DecimalType` fields use the direct decimal
+  ## appender overload. Nested fields (`seq[T]`, objects, tuples,
+  ## `Table`/`OrderedTable`, and `Option` of them) are converted with
   ## `toNimValue` and appended using the target column's logical type.
+  ## Uninitialized `DateTime`/`Timestamp` values raise `ValueError` naming the
+  ## field and table.
   ##
   ## Object rows match table columns by name (exact first, then
-  ## case-insensitive). A table column without a matching field receives its
-  ## DEFAULT (NULL when none is declared); an object field without a matching
-  ## column raises `ValueError` before any row is appended. Tuple rows (named
-  ## or anonymous) are matched positionally.
+  ## case-insensitive), honoring the `sqlName` field pragma when present. A
+  ## table column without a matching field receives its DEFAULT (NULL when none
+  ## is declared); an object field without a matching column raises
+  ## `ValueError` before any row is appended. Tuple rows (named or anonymous)
+  ## are matched positionally.
   var appender = newAppender(con, table)
   let plan = prepareAppendPlan[T](con, table, appender)
   for row in ent:
-    appendRowByPlan(appender, row, plan)
+    appendRowByPlan(appender, row, plan, table)
     appender.endRow()
   appender.flush()
 
@@ -927,16 +1100,19 @@ proc appendRows*[T: Values](
   ##
   ## Rows are consumed one at a time and are not retained after the appender
   ## accepts them. Use `Option` fields for nullable columns. Nested fields are
-  ## supported the same way as in the `openArray` overload.
+  ## supported the same way as in the `openArray` overload, including a
+  ## `sqlDefault` `Option` field emitting the column DEFAULT for `none`.
+  ## Uninitialized `DateTime`/`Timestamp` values raise `ValueError` naming the
+  ## field and table.
   ##
-  ## Object rows match columns by name (exact first, then case-insensitive);
-  ## missing columns get their DEFAULT, extra fields raise `ValueError` (the
-  ## plan is validated before the first row is consumed), and tuples are
-  ## positional.
+  ## Object rows match columns by name (exact first, then case-insensitive),
+  ## honoring the `sqlName` field pragma; missing columns get their DEFAULT,
+  ## extra fields raise `ValueError` (the plan is validated before the first
+  ## row is consumed), and tuples are positional.
   var appender = newAppender(con, table)
   let plan = prepareAppendPlan[T](con, table, appender)
   for row in rows():
-    appendRowByPlan(appender, row, plan)
+    appendRowByPlan(appender, row, plan, table)
     appender.endRow()
   appender.flush()
 
@@ -948,15 +1124,19 @@ proc appendRows*[T: Values](
   ## The callback receives an emitter and may produce rows lazily. The emitter
   ## consumes each row immediately; neither the callback nor the appender
   ## retains caller-owned row storage after emission. Nested fields are
-  ## supported the same way as in the `openArray` overload.
+  ## supported the same way as in the `openArray` overload, including a
+  ## `sqlDefault` `Option` field emitting the column DEFAULT for `none`.
+  ## Uninitialized `DateTime`/`Timestamp` values raise `ValueError` naming the
+  ## field and table.
   ##
-  ## Object rows match columns by name (exact first, then case-insensitive);
-  ## missing columns get their DEFAULT, extra fields raise `ValueError` (the
-  ## plan is validated before the callback runs), and tuples are positional.
+  ## Object rows match columns by name (exact first, then case-insensitive),
+  ## honoring the `sqlName` field pragma; missing columns get their DEFAULT,
+  ## extra fields raise `ValueError` (the plan is validated before the callback
+  ## runs), and tuples are positional.
   var appender = newAppender(con, table)
   let plan = prepareAppendPlan[T](con, table, appender)
   let emit = proc(row: T) {.closure.} =
-    appendRowByPlan(appender, row, plan)
+    appendRowByPlan(appender, row, plan, table)
     appender.endRow()
   produce(emit)
   appender.flush()

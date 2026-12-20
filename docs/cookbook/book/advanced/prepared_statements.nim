@@ -106,7 +106,29 @@ nbText: """
 `bindParameter` returns the 1-based index of the named placeholder and raises
 if the name is unknown. Call `executeStreaming(stmt)` instead of
 `executeMaterialized(stmt)` when the statement returns rows you want to stream.
+
+You can also bind named parameters directly from a tuple or object whose field
+names match the placeholders. Matching is exact first, then case-insensitive;
+a missing parameter field or an unused tuple field raises `ValueError`.
+Positional `?` placeholders still bind by position, even when you pass a named
+tuple.
 """
+
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  con.execute("CREATE TABLE note (id BIGINT, text VARCHAR)")
+
+  let ins = con.newStatement("INSERT INTO note VALUES ($id, $text)")
+  con.executeMaterialized(ins, (text: "first", id: 1'i64))
+  con.executeMaterialized(ins, (id: 2'i64, text: "second"))
+
+  let sel = con.newStatement(
+    "SELECT id, text FROM note WHERE id >= $minId ORDER BY id")
+  for chunk in con.executeStreaming(sel, (minId: 2'i64,)):
+    for text in chunk.vector(1).bindAs(DuckType.Varchar):
+      echo text
+
+  echo con.execute("SELECT * FROM note ORDER BY id")
 
 nbText: """
 ## Inspect parameter types

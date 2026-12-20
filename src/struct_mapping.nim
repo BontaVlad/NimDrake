@@ -1,11 +1,17 @@
 ## Mapping between Nim objects and DuckDB rows and STRUCT values.
 ##
-## Column names are matched case-insensitively. Extra columns are ignored,
-## missing optional fields become `none`, and missing required fields raise
-## `ValueError`. When *no* field name matches any column and the result has
-## exactly one STRUCT column, that column is decoded as the object itself
-## (e.g. `SELECT data FROM t` into the struct's own type). Decoded values
-## own their storage.
+## Column names are matched case-insensitively. A field's `sqlName` pragma
+## replaces the field name for the lookup, at the top level and
+## inside nested STRUCTs. Extra columns are ignored, missing optional fields
+## become `none`, and missing required fields raise `ValueError`. When *no*
+## field name matches any column and the result has exactly one STRUCT column,
+## that column is decoded as the object itself (e.g. `SELECT data FROM t` into
+## the struct's own type). Decoded values own their storage.
+##
+## Rows can also be decoded into tuples (anonymous or named). A tuple is
+## matched positionally to the result columns: the column count must equal the
+## tuple's arity (otherwise `ValueError`), and each element decodes like an
+## object field.
 ##
 ## Fields may be scalar types (including `DecimalType`, which accepts any
 ## `DECIMAL(w, s)` column), `Option[T]` (NULL or a missing column becomes
@@ -25,6 +31,7 @@ import std/[options, strutils, tables, times]
 
 import ./qresult
 import ./types
+import ./field_pragmas
 import ./compatibility/decimal_compat
 
 template unwrapped[T](_: typedesc[Option[T]]): typedesc[T] = T
@@ -175,15 +182,20 @@ proc collectObjectChildren[T: object](structView: ColumnView,
                                       plan: var DecodePlan, slot: int,
                                       context: string): int =
   ## Plans the children of a STRUCT node decoded into object `T`; children
-  ## are matched to STRUCT members by (case-insensitive) field name.
+  ## are matched to STRUCT members by (case-insensitive) field name, using a
+  ## field's `sqlName` pragma when present.
   if structView.ltype.childNames == nil:
     raise newException(ValueError, "STRUCT field names are unavailable")
   let names = structView.ltype.childNames[]
+  let fieldColumns = fieldColumnNames(T)
   result = slot + 1
   let bound = structView.bindAs(DuckType.Struct)
   var probe: T
-  for name, field in fieldPairs(probe):
-    let index = findField(names, name, context)
+  var fieldIndex = 0
+  for _, field in fieldPairs(probe):
+    let wanted = fieldColumns[fieldIndex]
+    inc fieldIndex
+    let index = findField(names, wanted, context)
     if index >= 0:
       result = collect[typeof(field)](
         bound.structChild(index), plan, result, context)
@@ -193,7 +205,7 @@ proc collectObjectChildren[T: object](structView: ColumnView,
       inc result, slotsFor(typeof(field))
     else:
       raise newException(ValueError,
-        "missing non-optional STRUCT field '" & name & "'")
+        "missing non-optional STRUCT field '" & wanted & "'")
 
 proc collect[T](view: ColumnView, plan: var DecodePlan, slot: int,
                 context: string): int =
@@ -271,49 +283,81 @@ proc newPlan(total: int): DecodePlan =
   result.lists = newSeq[RootRef](total)
   result.maps = newSeq[RootRef](total)
 
-proc rowPlan*[T: object](chunk: DataChunk): DecodePlan =
+proc rowPlan*[T: object | tuple](chunk: DataChunk): DecodePlan =
   ## Resolves every field of object `T` against `chunk.meta` and binds all
   ## needed views once for the whole chunk. Raises `ValueError` if a
   ## non-optional field has no matching column.
   ##
-  ## If no field name matches any column and the chunk has exactly one
-  ## STRUCT column, the whole object is decoded from that column instead.
-  var names = newSeq[string](chunk.meta.columns.len)
-  for index, column in chunk.meta.columns:
-    names[index] = column.name
-
-  block chooseStrategy:
+  ## Object fields match columns by name (case-insensitively), using the
+  ## field's `sqlName` pragma when present. If no field name matches any
+  ## column and the chunk has exactly one STRUCT column, the whole object is
+  ## decoded from that column instead.
+  ##
+  ## Tuple targets are matched positionally to the result columns: the column
+  ## count must equal the tuple's arity, otherwise `ValueError` is raised.
+  when T is tuple:
     var probe: T
-    for name, _ in fieldPairs(probe):
-      if findField(names, name, "query result") >= 0:
-        break chooseStrategy
-    if chunk.meta.columns.len == 1 and
-        chunk.meta.columns[0].kind == DuckType.Struct:
-      result = newPlan(slotsFor(T))
-      result.rootStruct = true
-      discard collect[T](chunk.vector(0), result, 0, "query result")
-      return
-
-  var probe: T
-  var total = 0
-  for _, field in fieldPairs(probe):
-    inc total, slotsFor(typeof(field))
-  result = newPlan(total)
-
-  var slot = 0
-  for name, field in fieldPairs(probe):
-    let index = findField(names, name, "query result")
-    if index >= 0:
-      slot = collect[typeof(field)](
-        chunk.vector(index), result, slot, "query result")
-    elif field is Option:
-      result.hasMissing = true
-      result.missing.add(slot)
-      inc slot, slotsFor(typeof(field))
-    else:
+    var arity = 0
+    for _, _ in fieldPairs(probe):
+      inc arity
+    if chunk.meta.columns.len != arity:
       raise newException(ValueError,
-        "missing non-optional column '" & name & "' for " & $T)
-  doAssert slot == total
+        "tuple arity mismatch: expected " & $arity & " columns, got " &
+        $chunk.meta.columns.len)
+    var total = 0
+    for _, field in fieldPairs(probe):
+      inc total, slotsFor(typeof(field))
+    result = newPlan(total)
+    var slot = 0
+    var column = 0
+    for _, field in fieldPairs(probe):
+      slot = collect[typeof(field)](
+        chunk.vector(column), result, slot, "tuple " & $T)
+      inc column
+    doAssert slot == total
+  else:
+    let fieldColumns = fieldColumnNames(T)
+    var names = newSeq[string](chunk.meta.columns.len)
+    for index, column in chunk.meta.columns:
+      names[index] = column.name
+
+    block chooseStrategy:
+      var probe: T
+      var fieldIndex = 0
+      for _, _ in fieldPairs(probe):
+        if findField(names, fieldColumns[fieldIndex], "query result") >= 0:
+          break chooseStrategy
+        inc fieldIndex
+      if chunk.meta.columns.len == 1 and
+          chunk.meta.columns[0].kind == DuckType.Struct:
+        result = newPlan(slotsFor(T))
+        result.rootStruct = true
+        discard collect[T](chunk.vector(0), result, 0, "query result")
+        return
+
+    var probe: T
+    var total = 0
+    for _, field in fieldPairs(probe):
+      inc total, slotsFor(typeof(field))
+    result = newPlan(total)
+
+    var slot = 0
+    var fieldIndex = 0
+    for _, field in fieldPairs(probe):
+      let wanted = fieldColumns[fieldIndex]
+      inc fieldIndex
+      let index = findField(names, wanted, "query result")
+      if index >= 0:
+        slot = collect[typeof(field)](
+          chunk.vector(index), result, slot, "query result")
+      elif field is Option:
+        result.hasMissing = true
+        result.missing.add(slot)
+        inc slot, slotsFor(typeof(field))
+      else:
+        raise newException(ValueError,
+          "missing non-optional column '" & wanted & "' for " & $T)
+    doAssert slot == total
 
 # ---------------------------------------------------------------------------
 # Row decoding
@@ -434,10 +478,11 @@ proc decodeAt[T](destination: var T, plan: DecodePlan, slot: int,
     decodeScalar(destination, requireCell[T](plan, slot, row), row)
     result = slot + 1
 
-proc decodeRow[T: object](plan: DecodePlan, row: int): T =
-  if plan.rootStruct:
-    discard decodeAt(result, plan, 0, row)
-    return
+proc decodeRow[T](plan: DecodePlan, row: int): T =
+  when T is object:
+    if plan.rootStruct:
+      discard decodeAt(result, plan, 0, row)
+      return
   var slot = 0
   for _, field in fieldPairs(result):
     slot = decodeAt[typeof(field)](field, plan, slot, row)
@@ -446,18 +491,21 @@ proc decodeRow[T: object](plan: DecodePlan, row: int): T =
 # Public surface: toSeq / toSeqInto / rows
 # ---------------------------------------------------------------------------
 
-proc toSeqInto*[T: object](chunk: DataChunk, destination: var seq[T]) =
+proc toSeqInto*[T: object | tuple](chunk: DataChunk,
+                                   destination: var seq[T]) =
   ## Decodes every row of `chunk` into `destination`, replacing its contents.
+  ## `T` may be an object or a tuple (matched positionally to the columns).
   let plan = rowPlan[T](chunk)
   destination.setLen(chunk.len)
   for row in 0..<chunk.len:
     destination[row] = decodeRow[T](plan, row)
 
-proc toSeqInto*[T: object](resultSet: QResult[Materialized],
-                           destination: var seq[T]) =
+proc toSeqInto*[T: object | tuple](resultSet: QResult[Materialized],
+                                   destination: var seq[T]) =
   ## Decodes every row of a materialized result into `destination`,
   ## replacing its contents. The destination is sized once from the known
-  ## row count.
+  ## row count. `T` may be an object or a tuple (matched positionally to the
+  ## columns).
   destination.setLen(resultSet.rlen)
   var next = 0
   for chunk in resultSet.chunks:
@@ -466,10 +514,11 @@ proc toSeqInto*[T: object](resultSet: QResult[Materialized],
       destination[next] = decodeRow[T](plan, row)
       inc next
 
-proc toSeqInto*[T: object](resultSet: sink QResult[Streaming],
-                           destination: var seq[T]) =
+proc toSeqInto*[T: object | tuple](resultSet: sink QResult[Streaming],
+                                   destination: var seq[T]) =
   ## Drains a streaming result into `destination`, replacing its contents;
-  ## each chunk is planned and decoded as it arrives.
+  ## each chunk is planned and decoded as it arrives. `T` may be an object or
+  ## a tuple (matched positionally to the columns).
   for chunk in items(resultSet):
     let base = destination.len
     let plan = rowPlan[T](chunk)
@@ -477,50 +526,57 @@ proc toSeqInto*[T: object](resultSet: sink QResult[Streaming],
     for row in 0..<chunk.len:
       destination[base + row] = decodeRow[T](plan, row)
 
-proc toSeqInto*[T: object](resultSet: var QResult[Streaming],
-                           destination: var seq[T]) =
+proc toSeqInto*[T: object | tuple](resultSet: var QResult[Streaming],
+                                   destination: var seq[T]) =
   ## Consumes a named streaming result by moving it into `toSeqInto`; after
   ## the call `resultSet` is moved-from.
   toSeqInto(move resultSet, destination)
 
-proc toSeq*[T: object](chunk: DataChunk, _: typedesc[T]): seq[T] =
-  ## Decodes every row of `chunk` into a fresh `seq[T]`.
+proc toSeq*[T: object | tuple](chunk: DataChunk, _: typedesc[T]): seq[T] =
+  ## Decodes every row of `chunk` into a fresh `seq[T]`. `T` may be an object
+  ## or a tuple (matched positionally to the columns).
   chunk.toSeqInto(result)
 
-proc toSeq*[T: object](resultSet: QResult[Materialized],
-                       _: typedesc[T]): seq[T] =
-  ## Decodes every row of a materialized result into a fresh `seq[T]`.
+proc toSeq*[T: object | tuple](resultSet: QResult[Materialized],
+                               _: typedesc[T]): seq[T] =
+  ## Decodes every row of a materialized result into a fresh `seq[T]`. `T`
+  ## may be an object or a tuple (matched positionally to the columns).
   resultSet.toSeqInto(result)
 
-proc toSeq*[T: object](resultSet: sink QResult[Streaming],
-                       _: typedesc[T]): seq[T] =
-  ## Drains a streaming result into a fresh `seq[T]`.
+proc toSeq*[T: object | tuple](resultSet: sink QResult[Streaming],
+                               _: typedesc[T]): seq[T] =
+  ## Drains a streaming result into a fresh `seq[T]`. `T` may be an object or
+  ## a tuple (matched positionally to the columns).
   resultSet.toSeqInto(result)
 
-proc toSeq*[T: object](resultSet: var QResult[Streaming],
-                       _: typedesc[T]): seq[T] =
+proc toSeq*[T: object | tuple](resultSet: var QResult[Streaming],
+                               _: typedesc[T]): seq[T] =
   ## Consumes a named streaming result by moving it into `toSeq`; after the
-  ## call `resultSet` is moved-from.
+  ## call `resultSet` is moved-from. `T` may be an object or a tuple (matched
+  ## positionally to the columns).
   toSeq(move resultSet, T)
 
-iterator rows*[T: object](chunk: DataChunk, _: typedesc[T]): T =
+iterator rows*[T: object | tuple](chunk: DataChunk, _: typedesc[T]): T =
   ## Yields each row of `chunk` decoded into `T` without building a sequence.
+  ## `T` may be an object or a tuple (matched positionally to the columns).
   let plan = rowPlan[T](chunk)
   for row in 0..<chunk.len:
     yield decodeRow[T](plan, row)
 
-iterator rows*[T: object](resultSet: QResult[Materialized],
-                          _: typedesc[T]): T =
-  ## Yields each row of a materialized result decoded into `T`.
+iterator rows*[T: object | tuple](resultSet: QResult[Materialized],
+                                  _: typedesc[T]): T =
+  ## Yields each row of a materialized result decoded into `T`. `T` may be an
+  ## object or a tuple (matched positionally to the columns).
   for chunk in resultSet.chunks:
     let plan = rowPlan[T](chunk)
     for row in 0..<chunk.len:
       yield decodeRow[T](plan, row)
 
-iterator rows*[T: object](resultSet: QResult[Streaming],
-                          _: typedesc[T]): T =
+iterator rows*[T: object | tuple](resultSet: QResult[Streaming],
+                                  _: typedesc[T]): T =
   ## Yields each row of a streaming result decoded into `T`, planning one
-  ## chunk at a time.
+  ## chunk at a time. `T` may be an object or a tuple (matched positionally
+  ## to the columns).
   for chunk in items(resultSet):
     let plan = rowPlan[T](chunk)
     for row in 0..<chunk.len:

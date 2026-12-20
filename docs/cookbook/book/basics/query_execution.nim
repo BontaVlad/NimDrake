@@ -65,6 +65,27 @@ nbCodeInBlock:
   """, (8.0,))
 
 nbText: """
+## Pass named parameters
+
+Write `$name` placeholders and pass a tuple or object whose field names match.
+Values bind by name, so the field order in the tuple does not matter. A
+missing or unused field raises `ValueError`. The same binding works with
+`executeMaterialized` and `executeStreaming`.
+"""
+
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  con.execute("CREATE TABLE user (id INTEGER, name VARCHAR, score DOUBLE)")
+  con.execute("INSERT INTO user VALUES ($id, $name, $score)",
+    (score: 9.5, name: "ada", id: 1))
+  con.execute("INSERT INTO user VALUES ($id, $name, $score)",
+    (id: 2, name: "linus", score: 7.0))
+
+  echo con.execute(
+    "SELECT id, name, score FROM user WHERE score >= $minScore ORDER BY id",
+    (minScore: 8.0,))
+
+nbText: """
 ## Run several statements in one call
 
 `execute` accepts a script with several statements separated by semicolons.
@@ -97,6 +118,18 @@ nbCodeInBlock:
   removeFile(csvPath)
 
 nbText: """
+The `readCsv(con, path)` helper wraps that query and binds the path for you.
+Pass `header = false` when the file has no header row.
+"""
+
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  let csvPath = getTempDir() / "cookbook_people_helper.csv"
+  writeFile(csvPath, "id,name\n1,alice\n2,bob\n")
+  echo con.readCsv(csvPath)
+  removeFile(csvPath)
+
+nbText: """
 ## Write and read Parquet
 
 `COPY ... TO` writes a table to a file, and `read_parquet` reads it back.
@@ -118,6 +151,36 @@ nbCodeInBlock:
   removeFile(parquetPath)
 
 nbText: """
+`copyTo(con, query, path)` exports a query to Parquet by default (pass
+`cfCsv` or `cfJson` for other formats), and `readParquet(con, path)` reads it
+back. Both bind the path for you.
+"""
+
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  con.execute("CREATE TABLE city (id INTEGER, name VARCHAR)")
+  con.execute("INSERT INTO city VALUES (1, 'Oslo'), (2, 'Lima')")
+
+  let parquetPath = getTempDir() / "cookbook_city_helper.parquet"
+  if fileExists(parquetPath):
+    removeFile(parquetPath)
+
+  con.copyTo("SELECT * FROM city ORDER BY id", parquetPath)
+  echo con.readParquet(parquetPath)
+  removeFile(parquetPath)
+
+nbText: """
+`readJson(con, path)` reads a JSON file the same way:
+"""
+
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  let jsonPath = getTempDir() / "cookbook_city_helper.json"
+  writeFile(jsonPath, "[{\"id\": 1, \"name\": \"Oslo\"}]\n")
+  echo con.readJson(jsonPath)
+  removeFile(jsonPath)
+
+nbText: """
 ## Export a query to CSV
 
 `COPY (query) TO ...` writes the result of any query to a file. Each option
@@ -136,6 +199,26 @@ nbCodeInBlock:
   con.execute(
     "COPY (SELECT id, points FROM score WHERE points >= 30 ORDER BY id) " &
     "TO '" & outPath & "' (HEADER)")
+  echo readFile(outPath)
+  removeFile(outPath)
+
+nbText: """
+The `copyTo` helper does the same with the path bound as a parameter; pass
+`cfCsv` to choose CSV (it includes a header row).
+"""
+
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  con.execute("CREATE TABLE score (id INTEGER, points INTEGER)")
+  con.execute("INSERT INTO score VALUES (1, 30), (2, 45), (3, 10)")
+
+  let outPath = getTempDir() / "cookbook_scores_helper.csv"
+  if fileExists(outPath):
+    removeFile(outPath)
+
+  con.copyTo(
+    "SELECT id, points FROM score WHERE points >= 30 ORDER BY id",
+    outPath, cfCsv)
   echo readFile(outPath)
   removeFile(outPath)
 
