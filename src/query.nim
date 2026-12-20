@@ -488,7 +488,10 @@ proc appendBorrowed*(
   appender.append(owned, target)
 
 template append*(appender: Appender, val: DataChunk): untyped =
-  ## Appends a DataChunk to the appender (zero-copy bulk insert).
+  ## Appends a whole DataChunk in one call: the fastest way to bulk-insert, with
+  ## no per-value FFI. Not zero-copy: DuckDB copies the chunk into the
+  ## appender's buffer (casting columns whose types differ) and again into the
+  ## table on flush.
   checkAppender(duckdb_append_data_chunk(appender, val.rawHandle),
     appender, "Failed to append DataChunk")
 
@@ -632,7 +635,7 @@ proc newPendingResult*(statement: Statement): PendingQueryResult =
   check(
     duckdbPendingPrepared(statement, result.addr),
     "Failed to execute the pending prepared statement",
-    `=destroy`(result),
+    (`=destroy`(result); wasMoved(result)),
   )
 
 proc newPendingStreamingResult*(statement: Statement): PendingQueryResult =
@@ -643,7 +646,7 @@ proc newPendingStreamingResult*(statement: Statement): PendingQueryResult =
   check(
     duckdbPendingPreparedStreaming(statement, result.addr),
     "Failed to execute the pending prepared streaming statement",
-    `=destroy`(result),
+    (`=destroy`(result); wasMoved(result)),
   )
 
 proc error*(pqresult: PendingQueryResult): string =
@@ -693,10 +696,15 @@ proc newAppender*(con: Connection, table: string): Appender =
   ## are buffered until `flush` or `close`; the handle is freed on destruction
   ## but rows are **not** flushed automatically.
   result = Appender(nil)
+  # DuckDB hands back a live appender even when creation fails (e.g. missing
+  # table), so it must be freed. `=destroy` takes its argument by value, so it
+  # frees the handle but leaves `result` dangling; reset it with `wasMoved`
+  # (no destroy) or the caller's cleanup destroys it a second time. Same for
+  # the pending-result constructors above.
   check(
     duckdb_appender_create(con.rawHandle, nil, table.cstring, result.addr),
     fmt"Failed to create appender for table: {table}",
-    `=destroy`(result),
+    (`=destroy`(result); wasMoved(result)),
   )
 
 proc newDataChunk*(appender: Appender): DataChunk =

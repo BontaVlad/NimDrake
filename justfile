@@ -1,6 +1,19 @@
 # ASan and leak detection on/off (overridable with `just --set asan 0 --set leaks false test`).
 asan := "1"
 leaks := "1"
+# Test build knobs (Nim 2.4), e.g. `just --set mm yrc test`, `just --set mode release test`.
+#   mm:   orc | arc | yrc (thread-safe ORC, new in 2.4) | atomicArc
+#   mode: debug (ASan + -d:useMalloc) | release (Nim's own allocator, no ASan:
+#         the configuration users ship, and the only one that exercises
+#         DuckDB-thread allocations through Nim's allocator)
+#   ic:   off | on (--ic:on incremental compilation: a no-change rebuild of the
+#         suite takes ~10s instead of ~70s). Off by default: with --ic:on on Nim
+#         2.4.5 the process exit status ignores `programResult` (even a bare
+#         `programResult = 1` exits 0), so failing unittest2 tests exit 0. Only
+#         use it for fast local iteration, never to decide pass/fail.
+mm := "orc"
+mode := "debug"
+ic := "off"
 bench_root := "benchmarks"
 bench_out := "nimcache/benchmarks"
 profile_out := "profiles"
@@ -27,7 +40,8 @@ test cores="1" features="" durations="":
         exit 2
     fi
 
-    OUT="nimcache/tests"; mkdir -p "$OUT"
+    # One output tree per mm/mode so configurations never share binaries or caches.
+    OUT="nimcache/tests/{{mm}}-{{mode}}"; mkdir -p "$OUT"
     rm -f "$OUT"/*.duration "$OUT/durations.sorted"
     FLAG=""
     if [[ "{{features}}" == "arrow" ]]; then
@@ -47,29 +61,40 @@ test cores="1" features="" durations="":
 
     run() {
         local f="$1" n; n="$(basename "$f" .nim)"; mkdir -p "$OUT/$n"
-        local SAN=""
-        if [[ "{{asan}}" == "1" || "{{asan}}" == "true" ]]; then
-            SAN="--passC:-fsanitize=address --passL:-fsanitize=address"
+        local SAN="" BUILD
+        if [[ "{{mode}}" == "release" ]]; then
+            BUILD="-d:release --opt:speed"
+        else
+            BUILD="-d:debug -d:nimDebugDlOpen --opt:none --debuginfo:on --debugger:native"
+            BUILD="$BUILD -d:useMalloc -d:noSignalHandler --passC:-O0 --passC:-g3"
+            if [[ "{{asan}}" == "1" || "{{asan}}" == "true" ]]; then
+                SAN="--passC:-fsanitize=address --passL:-fsanitize=address"
+            fi
         fi
-        local start end
+        local start end rc=0
         start=$(date +%s.%N)
+        # --warning:ImplicitCyclicImport: Nim 2.4 deprecates import cycles that
+        # are not annotated with {.cyclic.}.
         ASAN_OPTIONS="$ASAN" LSAN_OPTIONS="$LSAN" \
-            nim c -r --verbosity:0 --hints:off --mm:orc --excessiveStackTrace:on \
-            -d:debug -d:nimDebugDlOpen --opt:none --debuginfo:on --debugger:native \
-            -d:useMalloc -d:noSignalHandler $FLAG \
-            --passC:-O0 --passC:-g3 \
-            $SAN \
-            -o:"$OUT/$n/$n$EXEEXT" "$f"
+            nim c -r --verbosity:0 --hints:off --mm:{{mm}} --ic:{{ic}} \
+            --warning:ImplicitCyclicImport:on --excessiveStackTrace:on \
+            $BUILD $FLAG $SAN \
+            --nimcache:"$OUT/$n/cache" \
+            -o:"$OUT/$n/$n$EXEEXT" "$f" || rc=$?
         end=$(date +%s.%N)
         awk -v s="$start" -v e="$end" -v n="$n" 'BEGIN{printf "%.3f\t%s\n", e-s, n}' > "$OUT/$n.duration"
+        [[ $rc -eq 0 ]] || echo "FAILED: $f (exit $rc)" >&2
+        return $rc
     }
     export -f run
     export OUT ASAN LSAN EXEEXT FLAG
 
+    # Run every file, then fail if any failed (compile error, failed check, crash).
+    FAILED=0
     if [[ "{{cores}}" == "1" ]]; then
-        for f in "${FILES[@]}"; do run "$f"; done
+        for f in "${FILES[@]}"; do run "$f" || FAILED=1; done
     else
-        printf '%s\n' "${FILES[@]}" | xargs -P "{{cores}}" -I {} bash -c 'run "$1"' _ {}
+        printf '%s\n' "${FILES[@]}" | xargs -P "{{cores}}" -I {} bash -c 'run "$1"' _ {} || FAILED=1
     fi
 
     if [[ -n "$DUR" ]]; then
@@ -84,6 +109,7 @@ test cores="1" features="" durations="":
             head -n "$DUR" "$OUT/durations.sorted"
         fi
     fi
+    exit $FAILED
 
 # Run release Criterion benchmarks. Set `output` to a result directory.
 # Examples: `just benchmark`, `just benchmark benchmarks/bench_map.nim`,

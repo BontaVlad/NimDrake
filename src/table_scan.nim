@@ -114,21 +114,6 @@ var
 scanLock.initLock()
 
 # ---------------------------------------------------------------------------
-# Destructors for DuckDB-owned bind/init data
-# ---------------------------------------------------------------------------
-
-proc destroyEntry(p: pointer) {.cdecl.} =
-  ## Releases the `RegistryEntry` ref that was GC_ref'd in scanBind.  The entry
-  ## is also held by `ScanRegistry.data`, so the registry keeps it alive until
-  ## the database is closed; this only balances the bind-time ref.
-  GC_unref(cast[RegistryEntry](p))
-
-proc destroyInitData(p: pointer) {.cdecl.} =
-  let data = cast[ptr InitData](p)
-  `=destroy`(data[])
-  deallocShared(data)
-
-# ---------------------------------------------------------------------------
 # Table function callbacks
 # ---------------------------------------------------------------------------
 
@@ -163,8 +148,9 @@ proc scanBind(info: BindInfo) {.cdecl.} =
     ## -1 is DuckDB's convention for "unknown cardinality".
     info.setCardinality(-1, false)
 
-  GC_ref(entry)
-  info.setBindData(cast[pointer](entry), destroyEntry)
+  # The entry is also held by `ScanRegistry.data` until the database closes;
+  # this reference only lives as long as DuckDB's bind data.
+  info.setBindData(entry)
 
 proc scanInit(info: InitInfo) {.cdecl.} =
   let entry = cast[RegistryEntry](info.getBindData())
@@ -179,9 +165,7 @@ proc scanInit(info: InitInfo) {.cdecl.} =
       entry.makeFiller()
     else:
       legacyProjectedFiller(entry, projectedIds)
-  let data = cast[ptr InitData](allocShared0(sizeof(InitData)))
-  data[].fill = move(fill)
-  info.setInitData(cast[pointer](data), destroyInitData)
+  info.setInitData(InitData(fill: move(fill)))
 
 proc scanMain(info: FunctionInfo, rawChunk: duckdb_data_chunk) {.cdecl.} =
   let initData = cast[ptr InitData](info.getInitData())

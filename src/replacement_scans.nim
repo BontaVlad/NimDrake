@@ -156,15 +156,21 @@ proc addParameter*(info: ReplacementScanInfo, nv: NimValue) {.inline.} =
 
 # ---------------------------------------------------------------------------
 # Internal trampoline + ownership
+#
+# The only places DuckDB enters a replacement scan (registerReplacementScan
+# goes through `trampoline` too), so DuckDB worker threads get registered with
+# Nim's allocator here (see registerForeignThread).
 # ---------------------------------------------------------------------------
 
 proc destroyScanContext(p: pointer) {.cdecl.} =
+  registerForeignThread()
   if p != nil:
     GC_unref(cast[ReplacementScan](p))
 
 proc trampoline(info: duckdb_replacement_scan_info;
                 tableName: cstring;
                 data: pointer) {.cdecl.} =
+  registerForeignThread()
   if data != nil:
     let rs = cast[ReplacementScan](data)
     if rs[].callback != nil:

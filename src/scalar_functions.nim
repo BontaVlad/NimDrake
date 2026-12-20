@@ -106,7 +106,8 @@ macro registerScalar*(con: typed, procSym: typed): untyped =
   let sizeSym  = ident"size"
   let iSym     = ident"i"
 
-  let wrapperBody = newStmtList()
+  # DuckDB entry point: runs on DuckDB worker threads (see registerForeignThread).
+  let wrapperBody = newStmtList(newCall(bindSym"registerForeignThread"))
 
   # let size = int(duckdb_data_chunk_get_size(rawChunk))
   wrapperBody.add(newLetStmt(sizeSym,
