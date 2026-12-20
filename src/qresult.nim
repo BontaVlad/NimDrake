@@ -360,10 +360,10 @@ proc columnCount*(c: DataChunk): int {.inline.} = c.meta.columns.len
 proc makeColumnView(
     vec: duckdb_vector, ltype: LogicalType, chunk: DataChunk, length: int
 ): ColumnView {.inline.} =
-  ## Build a ColumnView from a raw vector + a freshly-minted LogicalType.
-  ## Used by child descent procs (structChild, listChild, etc.) where there
-  ## is no precomputed Column to draw from — scale/width/enumWidth are
-  ## derived via FFI because the LogicalType is fresh and un-cached.
+  ## Build a ColumnView from a raw vector + its LogicalType (usually a child
+  ## type cached on the parent). Used by child descent procs (structChild,
+  ## listChild, etc.) where there is no precomputed Column to draw from, so
+  ## scale/width/enumWidth are read from the LogicalType via FFI.
   result.kind = toDuckType(ltype)
   result.vec = vec
   result.ltype = ltype
@@ -572,6 +572,18 @@ proc initVector*[kt: static DuckType](
   result.length = length
   result.validity = cast[ptr UncheckedArray[uint64]](duckdb_vector_get_validity(vec))
   result.vec = vec
+  when kt == DuckType.Decimal or kt == DuckType.Enum or kt in DuckComplexKind:
+    # No chunk metadata to copy these from: read the vector's type once here
+    # (only for the kinds that need it), or decimals decode with scale 0, enums
+    # with a bogus width, and nested descent dereferences a nil `ltype`.
+    let lt = newLogicalType(duckdb_vector_get_column_type(vec))
+    when kt == DuckType.Decimal:
+      result.scale = int8(duckdb_decimal_scale(lt.handle))
+      result.width = int8(duckdb_decimal_width(lt.handle))
+    elif kt == DuckType.Enum:
+      result.enumWidth = cast[DuckType](duckdb_enum_internal_type(lt.handle))
+    else:
+      result.ltype = lt
 
 proc vector*[kt: static DuckType](
     chunk: duckdb_data_chunk, i: int, length: int = VECTOR_SIZE
@@ -771,14 +783,18 @@ proc readAt*[kt: static DuckType](v: ptr Vector[kt], i: int): nimOf(kt) {.inline
   ## and copy per row unless you use `borrow`. NULL rows yield
   ## `default(nimOf(kt))` / empty string / empty blob.
   doAssert i >= 0 and i < v[].length, "Vector index out of bounds: " & $i
-  when kt in DuckStringKind or kt in DuckBlobKind:
-    # DuckDB does not initialize the string_t cell of NULL rows; its length and
-    # pointer fields are garbage. Dereferencing them wild-reads arbitrary
-    # memory (crash under ASan). Read NULLs as empty values.
+  # DuckDB does not initialize the payload of NULL rows, for any kind: a
+  # string_t cell holds a garbage pointer/length (wild read, crash under
+  # ASan), and computed columns keep whatever the kernel wrote (e.g.
+  # `(i + 1) * NULL` leaves `i + 1`). Read NULLs as `default`.
+  when kt notin DuckPrimitiveKind:
     if not validAt(v[], i):
       return default(nimOf(kt))
   when kt in DuckPrimitiveKind:
-    cast[ptr UncheckedArray[nimOf(kt)]](v[].data)[i]
+    # Loading a NULL slot is harmless for plain values, so select rather than
+    # branch: keeps scan loops branch-free.
+    let raw = cast[ptr UncheckedArray[nimOf(kt)]](v[].data)[i]
+    if validAt(v[], i): raw else: default(nimOf(kt))
   elif kt == DuckType.Boolean:
     bool(cast[ptr UncheckedArray[uint8]](v[].data)[i])
   elif kt in DuckStringKind:
@@ -1178,9 +1194,11 @@ proc borrowUuid*(v: Vector[DuckType.UUID], i: int): Int128 {.inline.} =
 # Zero-copy descent procs — complex child kinds
 #
 # .. note:: Each descent proc (listChild, structChild, arrayChild,
-#   mapEntriesChild, unionMemberChild) mints a fresh `LogicalType` via FFI
-#   on every call.  Call them **once per chunk-vector** (not per row) to
-#   obtain the child `ColumnView`, then index that view by row.
+#   mapEntriesChild, unionMemberChild) reuses the child types cached on the
+#   parent's `LogicalType`, but still makes a few FFI calls (child vector,
+#   size, data and validity pointers). Call them **once per chunk-vector**
+#   (not per row) to obtain the child `ColumnView`, then index that view by
+#   row.
 # ---------------------------------------------------------------------------
 
 proc listChild*(v: Vector[DuckType.List]): ColumnView {.inline.} =
@@ -1690,12 +1708,16 @@ proc getOrDefault*[ktKey, ktVal: static DuckType](
 proc borrowMap*[ktKey, ktVal: static DuckType](
     mv: MapView[ktKey, ktVal], i: int): MapRowView[ktKey, ktVal] {.inline.} =
   ## Zero-copy view of MAP row `i` as a `MapRowView` — no per-row allocation.
+  ## NULL rows yield an empty view.
   doAssert i >= 0 and i < mv.length, "MapView index out of bounds: " & $i
-  let (off, ln) = mv.parent.mapEntry(i)
   result.keys = mv.keys
   result.vals = mv.vals
-  result.offset = int(off)
-  result.length = int(ln)
+  # A NULL row's entry is not guaranteed to be initialized; never let it
+  # index into the child vectors.
+  if mv.parent.valid(i):
+    let (off, ln) = mv.parent.mapEntry(i)
+    result.offset = int(off)
+    result.length = int(ln)
 
 proc `[]`*[ktKey, ktVal: static DuckType](
     mv: MapView[ktKey, ktVal], i: int): OrderedTable[nimOf(ktKey), nimOf(ktVal)] =
@@ -1760,13 +1782,17 @@ proc bindAs*[T](c: DataChunk, i: int, U: typedesc[seq[T]]): ListView[colDuckType
 proc borrowList*[kt: static DuckType](
     lv: ptr ListView[kt], i: int): SliceView[kt] {.inline.} =
   ## Zero-copy view of LIST row `i` as a `SliceView` — no per-row allocation.
+  ## NULL rows yield an empty slice.
   # This is the allocation-free path measured by
   # bench_data_paths/nested_borrowed. The returned view borrows lv[].child.
   doAssert i >= 0 and i < lv[].length, "ListView index out of bounds: " & $i
-  let (off, ln) = lv[].parent.listEntry(i)
   result.vec = addr lv[].child
-  result.offset = int(off)
-  result.length = int(ln)
+  # A NULL row's list entry is not guaranteed to be initialized; never let it
+  # index into the child vector.
+  if lv[].parent.valid(i):
+    let (off, ln) = lv[].parent.listEntry(i)
+    result.offset = int(off)
+    result.length = int(ln)
 
 template borrowList*[kt: static DuckType](
     lv: ListView[kt], i: int): SliceView[kt] =
@@ -2034,14 +2060,13 @@ proc newFiller*(q: QResult[Materialized]): FillFn =
   var idx = 0
   result = proc(chunk: duckdb_data_chunk): int {.closure, gcsafe.} =
     if idx >= chunks.len: return 0
-    let vectors = sourceVectors[idx]
-    let n = sourceLengths[idx]
+    let si = idx
     inc idx
-    for ci in 0 ..< nCols:
+    for ci in 0 ..< nCols:  # index in place: no per-chunk seq copy
       duckdb_vector_reference_vector(
         duckdb_data_chunk_get_vector(chunk, ci.idx_t),
-        vectors[ci])
-    return n
+        sourceVectors[si][ci])
+    return sourceLengths[si]
 
 proc newProjectedFiller*(q: QResult[Materialized], projectedIds: seq[int]): FillFn =
   ## Replays only the source vectors requested by a projected table scan.
@@ -2063,10 +2088,9 @@ proc newProjectedFiller*(q: QResult[Materialized], projectedIds: seq[int]): Fill
   result = proc(chunk: duckdb_data_chunk): int {.closure, gcsafe.} =
     if idx >= chunks.len:
       return 0
-    let vectors = sourceVectors[idx]
-    let n = sourceLengths[idx]
+    let si = idx
     inc idx
-    for pi in 0 ..< projectedIds.len:
+    for pi in 0 ..< projectedIds.len:  # index in place: no per-chunk seq copy
       duckdb_vector_reference_vector(
-        duckdb_data_chunk_get_vector(chunk, pi.idx_t), vectors[pi])
-    n
+        duckdb_data_chunk_get_vector(chunk, pi.idx_t), sourceVectors[si][pi])
+    sourceLengths[si]

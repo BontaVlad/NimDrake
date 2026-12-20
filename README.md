@@ -331,7 +331,7 @@ just test --features=arrow        # include Arrow tests
 just test --durations=10          # show the slowest tests
 just --set mode release test 8    # release build on Nim's own allocator (no ASan)
 just --set mm yrc test 8          # YRC, Nim 2.4's thread-safe ORC (also: arc, atomicArc)
-just --set ic off test 8          # disable --ic:on incremental compilation (default on)
+just --set ic on test 8           # --ic:on incremental compilation (fast rebuilds; exit status unreliable, see justfile)
 just cookbook                     # build and execute every cookbook snippet
 just cookbook-arrow               # also execute the optional Arrow snippets
 just checkdocs                    # check exported doc-comment coverage

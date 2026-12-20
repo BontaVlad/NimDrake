@@ -1235,3 +1235,42 @@ suite "QResult — composite nesting via bound views":
       # Expected: sum_{i=1..100} (3*i + 3) = 3 * sum(1..100) + 3*100
       let expect = 3'i64 * (10100'i64 div 2) + 3'i64 * 100
       check sum == expect
+
+suite "QResult — NULL payloads and raw vectors":
+  test "primitive NULL rows read as default, not the uninitialized payload":
+    # DuckDB computes arithmetic over every slot and only marks the result
+    # NULL, so the payload of these NULL rows holds `i + 1`, not 0.
+    let conn = newDatabase().connect()
+    var nulls, nonDefault = 0
+    for chunk in conn.execute(
+        "SELECT (i + 1) * CASE WHEN i % 5 = 0 THEN NULL ELSE 1 END " &
+        "FROM range(10000) t(i)"):
+      let v = chunk.vector(0).bindAs(DuckType.BigInt)
+      for i in 0 ..< v.len:
+        if not v.valid(i):
+          inc nulls
+          if v[i] != 0: inc nonDefault
+    check nulls == 2000
+    check nonDefault == 0
+
+  test "borrowList on a NULL row yields an empty slice":
+    let conn = newDatabase().connect()
+    for chunk in conn.execute(
+        "SELECT CASE WHEN i % 2 = 0 THEN [i, i + 1] END FROM range(100) t(i)"):
+      let lv = chunk.vector(0).bindAs seq[int64]
+      for i in 0 ..< lv.len:
+        if not lv.valid(i):
+          check lv.borrowList(i).len == 0
+
+  test "raw-chunk vector[kt] carries decimal scale, enum width and nested type":
+    let conn = newDatabase().connect()
+    for chunk in conn.execute(
+        "SELECT 12.345::DECIMAL(9,3), 'b'::ENUM('a', 'b'), [1, 2, 3]"):
+      let raw = chunk.rawHandle
+      let d = vector[DuckType.Decimal](raw, 0, chunk.len)
+      check d.scale == 3 and d.width == 9
+      check $d[0] == "12.345"
+      let e = vector[DuckType.Enum](raw, 1, chunk.len)
+      check e[0] == 1
+      let l = vector[DuckType.List](raw, 2, chunk.len)
+      check l.listChild.length == 3

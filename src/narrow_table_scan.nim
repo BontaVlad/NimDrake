@@ -1,20 +1,30 @@
 ## Register Arrow data (narrow `RecordBatch` / `ArrowTable`) as DuckDB views.
 ##
-## Zero-copy version.  The data path during a scan is:
+## Conversion happens once, at registration; scans are zero-copy. The data
+## path is:
 ##
 ##   RecordBatch
 ##     --(1) narrow `slice` (offset/length window, buffers shared)-->
 ##     --(2) exportRecordBatchArray -> ArrowArray C struct-->
-##     --(3) duckdb_data_chunk_from_arrow (ownership of the Arrow buffers is
-##           transferred to the DuckDB DataChunk — no copy is made) -->
+##     --(3) duckdb_data_chunk_from_arrow, at registration (DuckDB takes
+##           ownership of the Arrow buffers; see below for what it copies) -->
 ##     --(4) duckdb_vector_reference_vector per column at scan time
 ##           (the output vector references the converted vector; no data
 ##           is moved) -->
 ##   table-function output chunk
 ##
+## What step (3) copies depends on the column type (DuckDB's
+## `ArrowToDuckDBConversion`, checked against v2.0.1):
+##   * fixed-width numerics, date32 and timestamps: no copy; the DuckDB vector
+##     points at the Arrow buffer (DuckDB copies only if it is misaligned).
+##   * utf8/binary: a 16-byte `string_t` per row is built; strings of at most
+##     12 bytes are copied inline, longer ones point into the Arrow buffer.
+##   * booleans (bit-packed to one byte per row), list/map offsets (to
+##     `list_entry_t`), time, interval and some decimal/timezone kinds: copied
+##     or converted value by value.
+##   * validity bitmaps: copied whenever the column has nulls.
 ## Step (4) aliases the output vector to the converted vector via
-## `duckdb_vector_reference_vector` instead of calling `copyMem`, removing the
-## per-scan `ColumnCopier` pass entirely.
+## `duckdb_vector_reference_vector`, so nothing is copied per scan.
 ##
 ## Ownership notes:
 ##   * Per DuckDB's contract (`duckdb_data_chunk_from_arrow`), the resulting

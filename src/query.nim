@@ -488,7 +488,10 @@ proc appendBorrowed*(
   appender.append(owned, target)
 
 template append*(appender: Appender, val: DataChunk): untyped =
-  ## Appends a DataChunk to the appender (zero-copy bulk insert).
+  ## Appends a whole DataChunk in one call: the fastest way to bulk-insert, with
+  ## no per-value FFI. Not zero-copy: DuckDB copies the chunk into the
+  ## appender's buffer (casting columns whose types differ) and again into the
+  ## table on flush.
   checkAppender(duckdb_append_data_chunk(appender, val.rawHandle),
     appender, "Failed to append DataChunk")
 

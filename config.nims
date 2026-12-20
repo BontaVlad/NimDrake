@@ -2,7 +2,10 @@ import std/[cmdline, strutils, parseutils, os]
 
 # --- Project paths ---
 switch("path", thisDir() / "src")
-switch("define", "unittest2Compat=false")
+# unittest2's collect mode (-d:unittest2Compat=false) runs the tests from an
+# atexit handler, which on the C backend cannot change the exit status:
+# failing tests exited 0, so neither `just test` nor CI could fail on them.
+# Compat mode (the default) runs tests inline and exits 1 on failure.
 
 # --- Thread safety ---
 # thread-safe Database sharing requires threading/smartptrs which needs

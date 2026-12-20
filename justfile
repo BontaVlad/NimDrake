@@ -6,12 +6,14 @@ leaks := "1"
 #   mode: debug (ASan + -d:useMalloc) | release (Nim's own allocator, no ASan:
 #         the configuration users ship, and the only one that exercises
 #         DuckDB-thread allocations through Nim's allocator)
-#   ic:   on | off (--ic:on incremental compilation; full suite rebuild with no
-#         changes ~10s vs ~70s, cold build also faster. `--set ic off` if an
-#         IC bug is suspected.)
+#   ic:   off | on (--ic:on incremental compilation: a no-change rebuild of the
+#         suite takes ~10s instead of ~70s). Off by default: with --ic:on on Nim
+#         2.4.5 the process exit status ignores `programResult` (even a bare
+#         `programResult = 1` exits 0), so failing unittest2 tests exit 0. Only
+#         use it for fast local iteration, never to decide pass/fail.
 mm := "orc"
 mode := "debug"
-ic := "on"
+ic := "off"
 bench_root := "benchmarks"
 bench_out := "nimcache/benchmarks"
 profile_out := "profiles"
@@ -69,7 +71,7 @@ test cores="1" features="" durations="":
                 SAN="--passC:-fsanitize=address --passL:-fsanitize=address"
             fi
         fi
-        local start end
+        local start end rc=0
         start=$(date +%s.%N)
         # --warning:ImplicitCyclicImport: Nim 2.4 deprecates import cycles that
         # are not annotated with {.cyclic.}.
@@ -78,17 +80,21 @@ test cores="1" features="" durations="":
             --warning:ImplicitCyclicImport:on --excessiveStackTrace:on \
             $BUILD $FLAG $SAN \
             --nimcache:"$OUT/$n/cache" \
-            -o:"$OUT/$n/$n$EXEEXT" "$f"
+            -o:"$OUT/$n/$n$EXEEXT" "$f" || rc=$?
         end=$(date +%s.%N)
         awk -v s="$start" -v e="$end" -v n="$n" 'BEGIN{printf "%.3f\t%s\n", e-s, n}' > "$OUT/$n.duration"
+        [[ $rc -eq 0 ]] || echo "FAILED: $f (exit $rc)" >&2
+        return $rc
     }
     export -f run
     export OUT ASAN LSAN EXEEXT FLAG
 
+    # Run every file, then fail if any failed (compile error, failed check, crash).
+    FAILED=0
     if [[ "{{cores}}" == "1" ]]; then
-        for f in "${FILES[@]}"; do run "$f"; done
+        for f in "${FILES[@]}"; do run "$f" || FAILED=1; done
     else
-        printf '%s\n' "${FILES[@]}" | xargs -P "{{cores}}" -I {} bash -c 'run "$1"' _ {}
+        printf '%s\n' "${FILES[@]}" | xargs -P "{{cores}}" -I {} bash -c 'run "$1"' _ {} || FAILED=1
     fi
 
     if [[ -n "$DUR" ]]; then
@@ -103,6 +109,7 @@ test cores="1" features="" durations="":
             head -n "$DUR" "$OUT/durations.sorted"
         fi
     fi
+    exit $FAILED
 
 # Run release Criterion benchmarks. Set `output` to a result directory.
 # Examples: `just benchmark`, `just benchmark benchmarks/bench_map.nim`,
