@@ -6,14 +6,20 @@ nbInit(theme = useCookbook)
 nbText: """
 # Basics
 
-Fundamental recipes for opening a database, running queries, and reading
-results. Every recipe creates its own connection so that it can run
-independently.
+Start here. These chapters cover the everyday path: install NimDrake, open a
+database, run SQL, read the results, and keep changes safe with transactions.
 
-## Contents
-
-* [Database and Connections](database_and_connections.html)
-* [Query Execution](query_execution.html)
-* [Working with Results](working_with_results.html)
+* [Installation](installation.html): install the package and run a first query.
+* [Databases and Connections](database_and_connections.html): in-memory and
+  file databases, settings, read-only mode.
+* [Running Queries](query_execution.html): run SQL, pass parameters, query
+  CSV and Parquet files.
+* [Reading Results](working_with_results.html): print, get one value, read
+  rows as objects, read columns.
+* [Transactions](transactions.html): commit or roll back a group of changes.
+* [Tables from Nim Types](schema_creation.html): create tables and enums from
+  Nim types, inspect tables.
+* [Errors and Troubleshooting](troubleshooting.html): read error messages and
+  fix common problems.
 """
 nbSave

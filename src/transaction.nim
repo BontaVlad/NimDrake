@@ -19,13 +19,24 @@ template transient*(con: Connection, statements: untyped) =
 
 template transaction*(con: Connection, statements: untyped) =
   ## Runs `statements` inside a transaction that is **committed** once the
-  ## block finishes. If `BEGIN TRANSACTION` fails, the exception propagates
-  ## without a rollback; if the block or the `COMMIT` fails, `ROLLBACK` is
-  ## attempted before the exception is re-raised.
+  ## block finishes — including when it is left early with `return` or
+  ## `break`. If `BEGIN TRANSACTION` fails, the exception propagates without a
+  ## rollback; if the block or the `COMMIT` raises, `ROLLBACK` is attempted
+  ## before the exception is re-raised.
   con.execute("BEGIN TRANSACTION;")
+  var succeeded = true
   try:
     statements
-    con.execute("COMMIT TRANSACTION;")
   except Exception:
+    succeeded = false
     con.execute("ROLLBACK TRANSACTION;")
     raise
+  finally:
+    # COMMIT lives here (not after `statements`) so it is reachable when the
+    # block ends in `raise`/`return`, and still runs on early exits.
+    if succeeded:
+      try:
+        con.execute("COMMIT TRANSACTION;")
+      except Exception:
+        con.execute("ROLLBACK TRANSACTION;")
+        raise

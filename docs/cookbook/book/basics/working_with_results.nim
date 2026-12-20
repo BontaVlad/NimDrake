@@ -1,223 +1,240 @@
 import nimib, nimibook
 import ../cookbook_theme
 import nimdrake
-import std/sequtils
-import std/strutils
+import std/options
+
 nbInit(theme = useCookbook)
 
-proc stripBlockCode(code: string): string =
-  let lines = code.splitLines()
-  if lines.len == 0 or lines[0].strip != "block:":
-    return code
-  var outLines: seq[string]
-  for i in 1 ..< lines.len:
-    var l = lines[i]
-    if l.startsWith("  "):
-      l = l[2 .. ^1]
-    outLines.add l
-  outLines.join("\n")
-
 nbText: """
-## Working with Results
+# Reading Results
 
-Choose between materialized rows, streaming chunks, and typed column views.
+Every `execute` call returns a `QResult`. This chapter shows how to print it,
+take one value, map rows to Nim objects, and read a column or a whole result
+directly. Start with the first recipes; the later ones are for large results
+and tight loops.
 
-```nim
-import nimdrake
-```
+## Print a result
+
+For a quick look, `echo` a result. It prints the column names and rows as a
+table.
 """
 
-nbText: """
-## Access columns by index
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  echo con.execute("SELECT 1 AS id, 'hello' AS msg")
 
-`chunk.vector(i)` returns a view over the current DuckDB chunk. Use `bindAs` to
-select the expected type. Primitive values stay in DuckDB's buffer while you
-read them:
+nbText: """
+## Get a single value
+
+`scalar` returns the first cell of the result as a `NimValue`. Pass a
+`DuckType` to get a typed Nim value instead.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute("SELECT 42::BIGINT AS num, 'hello'::VARCHAR AS msg")
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  echo con.execute("SELECT 42::BIGINT").scalar(DuckType.BigInt)
+  echo con.execute("SELECT 'hello'").scalar(DuckType.Varchar)
+  echo con.execute("SELECT 42").scalar()   # NimValue
 
-    for chunk in r:
-      let nums = chunk.vector(0).bindAs DuckType.BigInt
-      let msgs = chunk.vector(1).bindAs DuckType.Varchar
-      echo nums[0], " ", msgs[0]
-
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-## Access columns by name
+`scalar` reads column 0 of row 0. The typed overload requires the column to
+have the requested `DuckType`.
 
-Use `chunk["name"]` for named access:
+## Count rows and inspect columns
+
+A materialized result knows its row count with `len`. `columns`,
+`columnName`, and `columnKind` describe the result schema.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute("SELECT 1::INTEGER AS x, 2::INTEGER AS y")
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  let r = con.execute("""
+    SELECT 42::INTEGER AS id, 'hi'::VARCHAR AS msg, 1.5::DOUBLE AS ratio
+  """)
 
-    for chunk in r:
-      let x = chunk["x"].bindAs DuckType.Integer
-      let y = chunk["y"].bindAs DuckType.Integer
-      echo x[0] + y[0]
+  echo "rows: ", r.len
+  for col in r.columns:
+    echo col.name, " -> ", col.kind
+  echo r.columnName(1), " is ", r.columnKind(1)
 
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-## Collect all values into a seq
+`len` works on materialized results only. A streaming result does not know
+its row count until you finish reading it.
 
-`toSeq` copies a column into a Nim sequence. Use it when the copied values need
-to outlive the result chunk or when a Nim container is the required API:
+## Read rows as objects
+
+`rows(T)` decodes each row into an object without building a sequence.
+`toSeq(T)` collects all rows into `seq[T]`. Column names match field names
+ignoring case; use `Option[T]` for fields that can be NULL. See
+[Objects and Rows](../datatypes/struct_mapping.html) for nested structs,
+lists, and enums.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute("SELECT i FROM generate_series(1, 5) AS t(i)")
+nbCodeInBlock:
+  type User = object
+    id: int64
+    name: string
+    note: Option[string]
 
-    for chunk in r:
-      let vals = chunk.vector(0).bindAs(DuckType.BigInt).toSeq
-      echo vals
+  let con = newDatabase().connect()
+  con.execute("CREATE TABLE user (id BIGINT, name VARCHAR, note VARCHAR)")
+  con.execute("""
+    INSERT INTO user VALUES (1, 'ada', 'admin'), (2, 'linus', NULL)
+  """)
 
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
+  let result = con.execute("SELECT * FROM user ORDER BY id")
+  for user in result.rows(User):
+    echo user.id, " ", user.name, " note=", user.note.get("-")
+
+  let users = con.execute("SELECT * FROM user ORDER BY id").toSeq(User)
+  echo users.len, " users, first: ", users[0].name
+
 nbText: """
-## Check for NULL values
+## Read a whole column
 
-Use `valid(i)` before reading a nullable value. Use `toSeqOpt` when you want a
-whole column and need to preserve NULL values in `Option[T]`:
+`chunk["name"]` (or `chunk.vector(i)` by index) gives a column view. Call
+`bindAs` with the column's `DuckType`, then `toSeq` to copy the values into
+a Nim sequence. `bindAs` itself is zero-copy; it only reads DuckDB's buffer.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute("SELECT NULL::BIGINT AS val, 42::BIGINT AS val2")
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  let r = con.execute("""
+    SELECT i AS id, 'row' || i::VARCHAR AS label
+    FROM range(1, 4) AS t(i)
+    ORDER BY i
+  """)
 
-    for chunk in r:
-      let v = chunk.vector(0).bindAs DuckType.BigInt
-      echo "NULL? ", not v.valid(0)  # true
-      echo "NULL? ", not v.valid(1)  # false
-      echo v.toSeqOpt
+  for chunk in r:
+    let ids = chunk.vector(0).bindAs(DuckType.BigInt).toSeq
+    let labels = chunk["label"].bindAs(DuckType.Varchar).toSeq
+    echo ids
+    echo labels
 
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-## Cross-chunk random access with Table API
+## Handle NULL values
 
-For random access across all chunks, use the `Table` API:
+Reading a NULL through `[]` or `toSeq` gives Nim's default value for the
+type. Check `valid(i)` first, or use `toSeqOpt` / `itemsOpt` to keep NULLs as
+`Option[T]`.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute("SELECT i FROM generate_series(1, 5000) AS t(i)")
-    let tbl = initTable(r)
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  let r = con.execute("""
+    SELECT x::BIGINT AS x
+    FROM (VALUES (1), (NULL), (3)) AS t(x)
+    ORDER BY x NULLS LAST
+  """)
 
-    let col = tbl.bindAs(0, DuckType.BigInt)
-    echo col[0]     # first row
-    echo col[4999]  # last row
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
+  for chunk in r:
+    let v = chunk.vector(0).bindAs(DuckType.BigInt)
+    for i in 0 ..< chunk.len:
+      echo i, ": valid=", v.valid(i), " value=",
+        (if v.valid(i): $v[i] else: "NULL")
+    echo "toSeqOpt: ", v.toSeqOpt
+    for item in v.itemsOpt:
+      echo item
+
 nbText: """
-## Iterate values directly
+## Stream chunks one at a time
 
-A bound vector is itself iterable — no index juggling needed:
+`executeStreaming` pulls chunks from DuckDB as you iterate, so memory stays
+bounded on large results. For each chunk, bind the columns you need.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute("SELECT i FROM generate_series(1, 5) AS t(i)")
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  let stmt = con.newStatement("SELECT i FROM range(100_000) AS t(i)")
 
-    for chunk in r:
-      for v in chunk.vector(0).bindAs(DuckType.BigInt):
-        echo "value: ", v
+  var rows = 0
+  for chunk in con.executeStreaming(stmt):
+    rows += chunk.vector(0).bindAs(DuckType.BigInt).len
+  echo "rows: ", rows
 
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-## Result metadata
+A streaming result supports one sequential pass and keeps the connection busy
+until iteration ends. Finish the loop before running another query on the
+same connection, or use another connection. For pausing and cancelling, see
+[Long-Running Queries](../advanced/long_running_queries.html).
 
-`columns` reports the result schema — name and `DuckType` per column:
+## Materialize a streaming result
+
+`materialize` drains a streaming result into a materialized one. Use it when
+you want `len`, repeated prints, or random access after streaming. It takes
+ownership of the stream and frees the connection when it finishes.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute(
-      "SELECT 42::INTEGER AS id, 'hi'::VARCHAR AS msg, 1.5::DOUBLE AS ratio"
-    )
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  let stmt = con.newStatement("SELECT i FROM range(3) AS t(i)")
+  let result = con.executeStreaming(stmt).materialize()
 
-    for col in r.columns:
-      echo col.name, " -> ", col.kind
+  echo result.len
+  echo result
 
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-## Single-value results with scalar
+## Access rows by position
 
-For one-column, one-row results, `scalar` returns the value directly — or
-`scalar(kt)` for a typed Nim value:
+`initTable` wraps a materialized result for random access across chunks.
+`bindAs` on the table gives a column you can index by global row number.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute("SELECT count(*)::BIGINT FROM generate_series(1, 10)")
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  let r = con.execute("SELECT i FROM range(5000) AS t(i)")
+  let table = initTable(r)
 
-    echo "count: ", r.scalar(DuckType.BigInt)
+  let col = table.bindAs("i", DuckType.BigInt)
+  echo table.len, ": ", col[0], " ... ", col[4999]
 
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-## Materialized result length
+## Put it together: a small report
 
-A materialized result knows its row count up front:
+This example combines several APIs: a prepared statement with a parameter,
+streaming execution, and `rows(T)` to decode each row into an object with a
+nullable field.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute("SELECT i FROM generate_series(1, 1000) AS t(i)")
+nbCodeInBlock:
+  type Reading = object
+    sensor: string
+    reading: float64
+    note: Option[string]
 
-    echo "rows: ", r.len
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
+  let con = newDatabase().connect()
+  con.execute("CREATE TABLE measurement (sensor VARCHAR, reading DOUBLE, note VARCHAR)")
+  con.execute("""
+    INSERT INTO measurement VALUES
+      ('north', 20.5, 'ok'), ('north', 21.0, 'ok'),
+      ('south', 19.0, 'sample'), ('south', 22.0, NULL)
+  """)
+
+  let stmt = con.newStatement("""
+    SELECT sensor, reading, NULLIF(note, 'sample') AS note
+    FROM measurement WHERE reading >= ? ORDER BY sensor, reading
+  """)
+
+  var rows = 0
+  var total = 0.0
+  for r in con.executeStreaming(stmt, (20.0,)).rows(Reading):
+    inc rows
+    total += r.reading
+    echo r.sensor, " ", r.reading, " note=", r.note.get("-")
+  echo "rows: ", rows, " total: ", total
+
 nbText: """
-## Build a typed report from a streaming result
+## Which reader should I use?
 
-This workflow combines a prepared statement, streaming execution, named
-columns, NULL handling, and a typed column total in one pass. Keep the chunk
-alive while you use its vector views, then store only the values that you need.
+| I want to... | Use |
+| --- | --- |
+| Print a result or debug a query | `echo result` |
+| Get one value | `result.scalar(DuckType.BigInt)` |
+| Map rows to Nim objects | `result.rows(T)` or `result.toSeq(T)` |
+| Read one column as a Nim seq | `chunk["col"].bindAs(DuckType.X).toSeq` |
+| Keep NULLs as `Option` | `toSeqOpt` or `itemsOpt` |
+| Process a huge result in bounded memory | `executeStreaming` |
+| Look up rows by position later | `initTable(result)` |
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    con.execute("""
-      CREATE TABLE measurements (
-        sensor VARCHAR,
-        reading DOUBLE,
-        note VARCHAR
-      )
-    """)
-    con.executeMaterialized(
-      "INSERT INTO measurements VALUES (?, ?, ?), (?, ?, ?), (?, ?, ?)",
-      ("north", 20.5, "ok", "north", 21.0, "ok", "south", 19.0, "sample"))
-
-    let stmt = con.newStatement("""
-      SELECT sensor, reading, NULLIF(note, 'sample') AS note
-      FROM measurements
-      WHERE reading >= ?
-      ORDER BY sensor
-    """)
-    let result = con.executeStreaming(stmt, (20.0,))
-
-    var rows = 0
-    var total = 0.0
-    for chunk in result:
-      let sensors = chunk["sensor"].bindAs DuckType.Varchar
-      let readings = chunk["reading"].bindAs DuckType.Double
-      let notes = chunk["note"].bindAs DuckType.Varchar
-      for i in 0 ..< chunk.len:
-        inc rows
-        total += readings[i]
-        echo sensors[i], " reading=", readings[i],
-          " note_is_null=", not notes.valid(i)
-
-    echo "rows: ", rows, " total: ", total
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbSave

@@ -65,7 +65,8 @@ proc rawHandle*(con: Connection): duckdbConnection {.inline.} =
 # --- QueryProgress accessors --------------------------------------------------
 
 proc percentage*(q: QueryProgress): float {.inline.} =
-  ## Fraction of work done: -1.0 when idle, otherwise 0.0..1.0.
+  ## Percent of work done: -1.0 when no query is running, otherwise
+  ## 0.0..100.0.
   q.p.percentage.float
 
 proc rowsProcessed*(q: QueryProgress): uint64 {.inline.} =

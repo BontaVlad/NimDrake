@@ -265,7 +265,7 @@ let result = query(con):
   where t1.id == ?(1)
 ```
 
-The [query execution cookbook](https://bontavlad.github.io/NimDrake/cookbook/basics/query_execution.html)
+The [query DSL cookbook](https://bontavlad.github.io/NimDrake/cookbook/advanced/query_dsl.html)
 documents inserts, updates, deletes, grouping, joins, parameters, and raw SQL
 splices.
 

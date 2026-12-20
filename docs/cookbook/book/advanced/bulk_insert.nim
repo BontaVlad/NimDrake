@@ -1,198 +1,282 @@
 import nimib, nimibook
 import ../cookbook_theme
 import nimdrake
-import std/options
-import std/strutils
+import std/[options, os]
+
 nbInit(theme = useCookbook)
 
-proc stripBlockCode(code: string): string =
-  let lines = code.splitLines()
-  if lines.len == 0 or lines[0].strip != "block:":
-    return code
-  var outLines: seq[string]
-  for i in 1 ..< lines.len:
-    var l = lines[i]
-    if l.startsWith("  "):
-      l = l[2 .. ^1]
-    outLines.add l
-  outLines.join("\n")
-
 nbText: """
-## Bulk Insert with Appender
+# Loading Data Fast
 
-High-throughput data loading with the Appender API.
-
-```nim
-import nimdrake
-```
+Load rows into an existing table. Start with `appendRows` for Nim data already
+in memory or generated on the fly, drop to the manual appender for per-row
+control, and use SQL when the data is already a file or a query result. To
+create the table first, see
+[Tables from Nim Types](../basics/schema_creation.html).
 """
 
 nbText: """
-## Basic appender usage
+## Insert many rows with appendRows
 
-The Appender is the fastest way to insert large volumes of data:
+`appendRows` takes a sequence of objects or tuples and writes each row with a
+typed appender. `Option` fields become SQL NULL for `none`.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    con.execute("CREATE TABLE logs (ts VARCHAR, level VARCHAR, msg VARCHAR)")
+nbCodeInBlock:
+  type Reading = object
+    id: int64
+    label: string
+    value: Option[float64]
 
-    var appender = con.newAppender("logs")
-    for i in 0 ..< 100:
-      appender.append("2024-01-01 00:00:00")
-      appender.append("INFO")
-      appender.append("Event " & $i)
-      appender.endRow()
-    appender.close()
+  let con = newDatabase().connect()
+  con.createTable("reading", Reading)
+  con.appendRows("reading", @[
+    Reading(id: 1, label: "temp", value: some(21.5)),
+    Reading(id: 2, label: "temp", value: none(float64)),
+  ])
+  con.appendRows("reading", @[(3'i64, "temp", some(22.0))])
 
-    let r = con.execute("SELECT count(*)::BIGINT AS n FROM logs")
-    echo r
+  echo con.execute("SELECT * FROM reading ORDER BY id")
 
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-## Appender with typed columns
-
-Match the column types in your table:
+Object fields match table columns by name (exact first, then
+case-insensitive): a column with no matching field gets its `DEFAULT` (NULL
+when none is declared), and an extra object field raises `ValueError` before
+any row is inserted. Tuple elements are always matched by position. Typed
+rows accept scalar fields — numbers, strings, `BLOB`, `bool`, dates and times,
+`TimeInterval`, `Int128`/`UInt128`, `Uuid`, Nim enums and `Option[T]` — and
+nested fields too: `seq[T]` becomes a LIST, an object or tuple becomes a
+STRUCT, and `Table`/`OrderedTable` becomes a MAP. `DecimalType` writes into a
+`DECIMAL` column, and `Option` of any of these writes NULL for `none`.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    con.execute("""
-      CREATE TABLE metrics (
-        id BIGINT,
-        value DOUBLE,
-        label VARCHAR,
-        active BOOLEAN
-      )
-    """)
-
-    var appender = con.newAppender("metrics")
-    for i in 1 .. 5:
-      appender.append(int64(i))
-      appender.append(i.float64 * 1.5)
-      appender.append("metric_" & $i)
-      appender.append(i mod 2 == 0)
-      appender.endRow()
-    appender.close()
-
-    let r = con.execute("SELECT * FROM metrics ORDER BY id")
-    echo r
-
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-## Appender from a sequence of tuples
+## Insert rows with nested fields
 
-Bulk insert from existing data:
+`createTable` builds the matching columns for `seq`, object and tuple fields.
+`appendRows` converts nested values using each target column's type, and
+`rows(T)` reads them back. For a MAP field, create the table with
+`MAP(K, V)` in SQL.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    con.execute("CREATE TABLE pairs (a INTEGER, b VARCHAR)")
+nbCodeInBlock:
+  type Address = object
+    city: string
+    zip: int32
 
-    let data = @[
-      @["1", "one"],
-      @["2", "two"],
-      @["3", "three"],
-    ]
-    con.appendRows("pairs", data)
+  type Person = object
+    id: int64
+    tags: seq[string]
+    home: Address
 
-    let r = con.execute("SELECT * FROM pairs ORDER BY a")
-    echo r
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
+  let con = newDatabase().connect()
+  con.createTable("person_nested", Person)
+  con.appendRows("person_nested", @[
+    Person(id: 1, tags: @["nim", "sql"], home: Address(city: "Paris", zip: 75001)),
+    Person(id: 2, tags: @[], home: Address(city: "Rome", zip: 100)),
+  ])
+
+  for person in con.execute("SELECT * FROM person_nested ORDER BY id").rows(Person):
+    echo person.id, " ", person.tags, " ", person.home.city
+
 nbText: """
-## Append NULL values with Option
-
-`append(none(T))` writes SQL NULL, `append(some(v))` a value:
+Nested values are cast to the column type when possible, so `seq[int64]` can
+fill an `INTEGER[]` column. STRUCT fields match the table's column by name
+(exact first, then case-insensitive): a missing field is written as NULL and
+an extra field raises `ValueError`.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    con.execute("CREATE TABLE null_test (i INTEGER, s VARCHAR, d DOUBLE)")
+nbText: """
+## Insert rows from an iterator
 
-    var appender = con.newAppender("null_test")
-    appender.append(some(1'i32))
-    appender.append(none(string))
-    appender.append(none(float64))
+Pass an iterator when rows are generated one at a time and you do not want to
+build a sequence first. Any `{.closure.}` iterator that yields tuples or
+objects works.
+"""
+
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  con.execute("CREATE TABLE item (id BIGINT, name VARCHAR)")
+
+  iterator itemsToInsert(): (int64, string) {.closure.} =
+    for i in 1 .. 3:
+      yield (int64(i), "item" & $i)
+
+  con.appendRows("item", itemsToInsert)
+  echo con.execute("SELECT * FROM item ORDER BY id")
+
+nbText: """
+## Insert rows from a producer callback
+
+The callback overload hands you an `emit` proc; call it for each row. Both
+this overload and the iterator overload keep one appender open until all rows
+are produced, then flush. Wrap them in `con.transaction:` when a failure part
+way through must roll back.
+"""
+
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  con.execute("CREATE TABLE job (id BIGINT, name VARCHAR)")
+
+  con.appendRows("job", proc(emit: proc(row: (int64, string)) {.closure.}) {.closure.} =
+    for i in 1 .. 3:
+      emit((int64(i), "job" & $i)))
+
+  echo con.execute("SELECT * FROM job ORDER BY id")
+
+nbText: """
+## Insert homogeneous rows in chunks
+
+When every cell has the same Nim type `T`, `seq[seq[T]]` writes numbers
+straight into a chunk and crosses the appender once per chunk. It is the
+fastest `appendRows` form for numeric tables, and it runs inside a
+transaction.
+"""
+
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  con.execute("CREATE TABLE point (x DOUBLE, y DOUBLE)")
+  con.appendRows("point", @[
+    @[1.0, 2.0],
+    @[3.0, 4.0],
+    @[5.0, 6.0],
+  ])
+
+  echo "sum x: ", con.execute("SELECT sum(x) FROM point").scalar(DuckType.Double)
+
+nbText: """
+Every row must have the same column count as the table. Use
+`seq[seq[Option[T]]]` when cells can be NULL. A width mismatch raises
+`ValueError` and rolls back the transaction.
+"""
+
+nbText: """
+## Use the appender for full control
+
+`newAppender` gives you a row-by-row writer: call `append` for each column,
+`endRow` to finish the row, and `close` (or `flush`) when done. The appender is
+single-use, move-only, and must not outlive its connection.
+"""
+
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  con.execute("CREATE TABLE log (id BIGINT, message VARCHAR)")
+
+  var appender = con.newAppender("log")
+  for i in 1 .. 3:
+    appender.append(int64(i))
+    appender.append("event " & $i)
     appender.endRow()
-    appender.append(some(2'i32))
-    appender.append(some("b"))
-    appender.append(some(2.5))
-    appender.endRow()
-    appender.close()
+  appender.close()
 
-    let r = con.execute("SELECT * FROM null_test ORDER BY i")
-    for chunk in r:
-      for row in 0 ..< chunk.len:
-        echo chunk.bindAs(0, DuckType.Integer)[row],
-          " s_valid=", chunk.vector(1).valid(row),
-          " d_valid=", chunk.vector(2).valid(row)
+  echo con.execute("SELECT * FROM log ORDER BY id")
 
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-## Append DEFAULT values
-
-`append()` with no argument lets DuckDB fill in the column default:
+`append` has typed overloads for every supported Nim scalar, including enums,
+dates and times, intervals, `DecimalType`, `Int128`, `UInt128` and `Uuid`, plus
+`append(Option[T])` for nullable cells. `append(DecimalType)` sends the decimal
+text and DuckDB casts it to the column, rounding to a `DECIMAL` scale.
+`append()` with no argument writes the column default. `close` flushes the
+buffered rows and closes the appender; `flush` commits without closing.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    con.execute("CREATE TABLE default_test (a INTEGER, b INTEGER DEFAULT 5)")
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  con.execute("CREATE TABLE price (id BIGINT, amount DECIMAL(10, 2))")
 
-    var appender = con.newAppender("default_test")
-    appender.append(42'i32)
-    appender.append()
-    appender.endRow()
-    appender.close()
+  var appender = con.newAppender("price")
+  appender.append(1'i64)
+  appender.append(newDecimal("12.345"))   # rounded to 12.35
+  appender.endRow()
+  appender.close()
 
-    let r = con.execute("SELECT * FROM default_test")
-    echo r
+  echo con.execute("SELECT * FROM price")
 
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-## Append typed nullable rows
+## Insert default values and catch column mismatches
 
-Use `appendRows` when your input already exists as Nim values. A tuple gives
-the row shape, and `Option[T]` maps directly to a nullable DuckDB column.
+Every column must be appended before `endRow`. A missing column raises
+`OperationError` at `endRow`.
 """
 
-nbCode:
-  block:
-    type Reading = tuple[id: int64, label: string, value: Option[float64]]
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  con.execute("CREATE TABLE setting (id INTEGER, retries INTEGER DEFAULT 3)")
 
-    let con = newDatabase().connect()
-    con.execute("CREATE TABLE readings (id BIGINT, label VARCHAR, value DOUBLE)")
+  var appender = con.newAppender("setting")
+  appender.append(1'i32)
+  appender.append()        # DEFAULT 3
+  appender.endRow()
+  appender.close()
+  echo con.execute("SELECT * FROM setting")
 
-    let rows: seq[Reading] = @[
-      (int64(1), "temperature", some(21.5)),
-      (int64(2), "temperature", none(float64)),
-      (int64(3), "temperature", some(22.0)),
-    ]
-    con.appendRows("readings", rows)
+  con.execute("CREATE TABLE strict (a INTEGER, b INTEGER)")
+  var bad = con.newAppender("strict")
+  bad.append(1'i32)        # column b is missing
+  try:
+    bad.endRow()
+  except OperationError as e:
+    echo e.msg
 
-    echo con.execute("SELECT id, label, value FROM readings ORDER BY id")
-
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-## Column-count errors surface at endRow
+## Copy rows with INSERT INTO ... SELECT
 
-Column-count mistakes raise `OperationError` when the row is closed:
+If the data is already in DuckDB, let SQL copy or transform it.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    con.execute("CREATE TABLE no_default_test (a INTEGER, b INTEGER)")
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  con.execute("""
+    CREATE TABLE source AS
+    SELECT i AS id, 'n' || i AS name FROM range(1, 4) AS t(i)
+  """)
+  con.execute("CREATE TABLE target (id BIGINT, name VARCHAR)")
+  con.execute("""
+    INSERT INTO target SELECT id, name FROM source WHERE id >= 2
+  """)
 
-    var appender = con.newAppender("no_default_test")
-    appender.append(1'i32)  # b has no default and was never appended
-    try:
-      appender.endRow()
-    except OperationError as e:
-      echo "Caught error: ", e.msg
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
+  echo con.execute("SELECT * FROM target ORDER BY id")
+
+nbText: """
+`CREATE TABLE target AS SELECT ...` builds the table and fills it in one step.
+Use `INSERT INTO ... SELECT` when the target already exists.
+"""
+
+nbText: """
+## Load CSV and Parquet files
+
+`COPY` loads a file into an existing table; `read_csv_auto` and `read_parquet`
+query files directly. See [Running Queries](../basics/query_execution.html)
+for other file options.
+"""
+
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  let path = getTempDir() / "nimdrake_bulk_insert.csv"
+  writeFile(path, "id,name\n10,Ann\n11,Ben\n")
+
+  con.execute("CREATE TABLE person (id BIGINT, name VARCHAR)")
+  con.execute("COPY person FROM '" & path & "' (HEADER)")
+  echo con.execute("SELECT * FROM person ORDER BY id")
+
+  echo con.execute("SELECT * FROM read_csv_auto('" & path & "') ORDER BY id")
+  removeFile(path)
+
+nbText: """
+## Choose a loading method
+
+| I have... | Use |
+| --- | --- |
+| A `seq` of objects or tuples | `con.appendRows("t", rows)` |
+| Rows generated by an iterator | `con.appendRows("t", iterator)` |
+| Rows generated by a callback | `con.appendRows("t", proc(emit: ...))` |
+| Flat rows of one Nim type, large numeric data | `con.appendRows("t", seq[seq[T]])` |
+| `NimValue` rows with nested values | `con.appendRows("t", seq[seq[NimValue]])` |
+| Per-row logic, defaults, manual chunk building | `newAppender` + `append` / `endRow` / `close` |
+| Data already in DuckDB | `INSERT INTO ... SELECT` or `CREATE TABLE ... AS SELECT` |
+| CSV or Parquet files | `COPY ... FROM`, `read_csv_auto`, `read_parquet` |
+
+When in doubt, start with `appendRows`.
+"""
+
 nbSave

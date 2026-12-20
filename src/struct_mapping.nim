@@ -7,6 +7,13 @@
 ## (e.g. `SELECT data FROM t` into the struct's own type). Decoded values
 ## own their storage.
 ##
+## Fields may be scalar types (including `DecimalType`, which accepts any
+## `DECIMAL(w, s)` column), `Option[T]` (NULL or a missing column becomes
+## `none`), nested objects matched against a STRUCT, `seq[T]` matched
+## against a LIST, `Table[K, V]` and `OrderedTable[K, V]` matched against a
+## MAP (scalar keys and values, including `DecimalType`; `OrderedTable` keeps
+## the entry order), and Nim enums matched against a DuckDB ENUM.
+##
 ## Decoding is planned once per chunk: `rowPlan` resolves every field of the
 ## target object against the chunk schema, binds all column and STRUCT-child
 ## views up front, translates ENUM dictionaries into Nim ordinals, and binds
@@ -14,13 +21,19 @@
 ## `toSeq` / `toSeqInto`, or iterate lazily with `rows`. DDL generation and
 ## named-type creation live in the `ddl` module.
 
-import std/[options, strutils, times]
+import std/[options, strutils, tables, times]
 
 import ./qresult
 import ./types
+import ./compatibility/decimal_compat
 
 template unwrapped[T](_: typedesc[Option[T]]): typedesc[T] = T
   ## The value type inside an `Option[T]`.
+
+template mapKeyType[K, V](_: typedesc[Table[K, V]]): typedesc = K
+template mapValueType[K, V](_: typedesc[Table[K, V]]): typedesc = V
+template mapKeyType[K, V](_: typedesc[OrderedTable[K, V]]): typedesc = K
+template mapValueType[K, V](_: typedesc[OrderedTable[K, V]]): typedesc = V
 
 proc findField(names: openArray[string], wanted, context: string): int =
   ## Exact-match lookup with a case-insensitive fallback; raises `ValueError`
@@ -42,6 +55,16 @@ proc findField(names: openArray[string], wanted, context: string): int =
           "ambiguous case-insensitive field '" & wanted & "' in " &
           context)
       result = index
+
+func fieldKind(T: typedesc): DuckType =
+  ## The DuckDB kind used to validate and decode a mapped field. A
+  ## `DecimalType` field reads any `DECIMAL(w, s)` column; writing a decimal
+  ## still needs explicit width/scale, so the global `toDuckType` stays
+  ## strict.
+  when T is DecimalType:
+    DuckType.Decimal
+  else:
+    toDuckType(T)
 
 proc requireKind(view: ColumnView, expected: DuckType, valueType: string) =
   if view.kind != expected:
@@ -65,13 +88,15 @@ func slotsFor[T](_: typedesc[T]): int =
     1 + slotsFor(unwrapped(T))
   elif T is seq:
     1
+  elif T is Table or T is OrderedTable:
+    1
   elif T is tuple:
     var value: T
     result = 1
     for _, field in fieldPairs(value):
       result += slotsFor(typeof(field))
   elif T is object:
-    const kind = toDuckType(T)
+    const kind = fieldKind(T)
     when kind == DuckType.Invalid:
       var value: T
       result = 1
@@ -88,6 +113,11 @@ type
     ## `DecodePlan.lists` and cast back by `decodeAt` for `seq` fields.
     view: ListView[kt]
 
+  MapBox[ktKey, ktVal: static DuckType] = ref object of RootObj
+    ## Type-erased holder for a chunk-bound `MapView`, stored in
+    ## `DecodePlan.maps` and cast back by `decodeAt` for `Table` fields.
+    view: MapView[ktKey, ktVal]
+
   DecodePlan = object
     ## All per-chunk state needed to decode rows without further FFI calls.
     ##
@@ -98,6 +128,7 @@ type
     slots: seq[ColumnView]
     enumBySlot: seq[seq[int32]]
     lists: seq[RootRef]
+    maps: seq[RootRef]
     missing: seq[int]
     hasMissing: bool
     rootStruct: bool ## True when the whole object is decoded from a single
@@ -107,7 +138,7 @@ proc storeValidated[T](view: ColumnView, plan: var DecodePlan,
                        slot: int): int =
   ## Validates `view` against the canonical DuckDB kind of `T`, stores it,
   ## and returns the next slot. Compile-time error for unmapped types.
-  const kind = toDuckType(T)
+  const kind = fieldKind(T)
   when kind == DuckType.Invalid:
     {.error: "unsupported struct mapping field type " & $T.}
   view.requireKind(kind, $T)
@@ -175,8 +206,23 @@ proc collect[T](view: ColumnView, plan: var DecodePlan, slot: int,
     view.requireKind(DuckType.List, $T)
     plan.slots[slot] = view
     type Element = typeof(default(T)[0])
-    plan.lists[slot] = ListViewBox[colDuckTypeOf(Element)](
-      view: view.bindAs(seq[Element]))
+    plan.lists[slot] = ListViewBox[fieldKind(Element)](
+      view: initListView[fieldKind(Element)](view))
+    slot + 1
+  elif T is Table or T is OrderedTable:
+    type Key = mapKeyType(T)
+    type Value = mapValueType(T)
+    const keyKind = fieldKind(Key)
+    const valueKind = fieldKind(Value)
+    when keyKind == DuckType.Invalid or valueKind == DuckType.Invalid:
+      {.error: "unsupported MAP key/value type in struct mapping: " & $T.}
+    elif keyKind in DuckComplexKind or valueKind in DuckComplexKind:
+      {.error: "MAP key/value must be scalar in struct mapping: " & $T.}
+    else:
+      view.requireKind(DuckType.Map, $T)
+      plan.slots[slot] = view
+      plan.maps[slot] = MapBox[keyKind, valueKind](
+        view: initMapView[keyKind, valueKind](view))
     slot + 1
   elif T is enum:
     view.requireKind(DuckType.Enum, $T)
@@ -209,7 +255,7 @@ proc collect[T](view: ColumnView, plan: var DecodePlan, slot: int,
     plan.slots[slot] = view
     collectTupleChildren[T](view, plan, slot)
   elif T is object:
-    const kind = toDuckType(T)
+    const kind = fieldKind(T)
     when kind == DuckType.Invalid:
       view.requireKind(DuckType.Struct, $T)
       plan.slots[slot] = view
@@ -223,6 +269,7 @@ proc newPlan(total: int): DecodePlan =
   result.slots = newSeq[ColumnView](total)
   result.enumBySlot = newSeq[seq[int32]](total)
   result.lists = newSeq[RootRef](total)
+  result.maps = newSeq[RootRef](total)
 
 proc rowPlan*[T: object](chunk: DataChunk): DecodePlan =
   ## Resolves every field of object `T` against `chunk.meta` and binds all
@@ -273,7 +320,7 @@ proc rowPlan*[T: object](chunk: DataChunk): DecodePlan =
 # ---------------------------------------------------------------------------
 
 proc decodeScalar[T](destination: var T, view: ColumnView, row: int) =
-  const kind = toDuckType(T)
+  const kind = fieldKind(T)
   when kind == DuckType.Invalid:
     {.error: "unsupported struct mapping field type " & $T.}
   else:
@@ -292,6 +339,18 @@ proc requireCell[T](plan: DecodePlan, slot, row: int): ColumnView =
   if not result.valid(row):
     raise newException(ValueError,
       "NULL in non-optional field of type " & $T)
+
+proc convertMapScalar[T](raw: nimOf(fieldKind(T))): T {.inline.} =
+  ## Converts a map key/value read from a `MapView` into the Nim field type
+  ## `T` (handling `int`/`uint`/`DateTime` narrowing/widening aliases).
+  when T is int:
+    int(raw)
+  elif T is uint:
+    uint(raw)
+  elif T is DateTime:
+    DateTime(raw)
+  else:
+    raw
 
 proc decodeAt[T](destination: var T, plan: DecodePlan, slot: int,
                  row: int): int
@@ -316,8 +375,20 @@ proc decodeAt[T](destination: var T, plan: DecodePlan, slot: int,
   elif T is seq:
     type Element = typeof(default(T)[0])
     discard requireCell[T](plan, slot, row)
-    destination = cast[ListViewBox[colDuckTypeOf(Element)]](
+    destination = cast[ListViewBox[fieldKind(Element)]](
       plan.lists[slot]).view[row]
+    result = slot + 1
+  elif T is Table or T is OrderedTable:
+    discard requireCell[T](plan, slot, row)
+    type Key = mapKeyType(T)
+    type Value = mapValueType(T)
+    const keyKind = fieldKind(Key)
+    const valueKind = fieldKind(Value)
+    let mapView = cast[MapBox[keyKind, valueKind]](plan.maps[slot]).view
+    destination.clear()
+    for key, value in mapView[row]:
+      destination[convertMapScalar[Key](key)] =
+        convertMapScalar[Value](value)
     result = slot + 1
   elif T is enum:
     let view = requireCell[T](plan, slot, row)
@@ -350,7 +421,7 @@ proc decodeAt[T](destination: var T, plan: DecodePlan, slot: int,
     for _, field in fieldPairs(destination):
       result = decodeAt[typeof(field)](field, plan, result, row)
   elif T is object:
-    const kind = toDuckType(T)
+    const kind = fieldKind(T)
     when kind == DuckType.Invalid:
       discard requireCell[T](plan, slot, row).bindAs(DuckType.Struct)
       result = slot + 1
@@ -406,6 +477,12 @@ proc toSeqInto*[T: object](resultSet: sink QResult[Streaming],
     for row in 0..<chunk.len:
       destination[base + row] = decodeRow[T](plan, row)
 
+proc toSeqInto*[T: object](resultSet: var QResult[Streaming],
+                           destination: var seq[T]) =
+  ## Consumes a named streaming result by moving it into `toSeqInto`; after
+  ## the call `resultSet` is moved-from.
+  toSeqInto(move resultSet, destination)
+
 proc toSeq*[T: object](chunk: DataChunk, _: typedesc[T]): seq[T] =
   ## Decodes every row of `chunk` into a fresh `seq[T]`.
   chunk.toSeqInto(result)
@@ -419,6 +496,12 @@ proc toSeq*[T: object](resultSet: sink QResult[Streaming],
                        _: typedesc[T]): seq[T] =
   ## Drains a streaming result into a fresh `seq[T]`.
   resultSet.toSeqInto(result)
+
+proc toSeq*[T: object](resultSet: var QResult[Streaming],
+                       _: typedesc[T]): seq[T] =
+  ## Consumes a named streaming result by moving it into `toSeq`; after the
+  ## call `resultSet` is moved-from.
+  toSeq(move resultSet, T)
 
 iterator rows*[T: object](chunk: DataChunk, _: typedesc[T]): T =
   ## Yields each row of `chunk` decoded into `T` without building a sequence.

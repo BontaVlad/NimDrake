@@ -134,6 +134,112 @@ suite "Test replacement scans (Nim API)":
       check vals.len == 4
       check vals == @[0'i64, 1'i64, 2'i64, 3'i64]
 
+  test "registerReplacementScan macro — 2-param proc still works":
+    let
+      db = newDatabase()
+      conn = db.connect()
+
+    proc twoParamScan(info: ReplacementScanInfo, tableName: string) =
+      try:
+        let n = parseInt(tableName).int64
+        info.setFunctionName("range")
+        info.addParameter(n)
+      except ValueError:
+        discard
+
+    registerReplacementScan(db, twoParamScan)
+
+    let res = conn.execute(""" SELECT * FROM "3" """)
+    for chunk in res:
+      let vals = chunk.bindAs(0, DuckType.BigInt).toSeq
+      check vals.len == 3
+      check vals == @[0'i64, 1'i64, 2'i64]
+
+  test "registerReplacementScan macro — typed ref data":
+    type ScanConfig = ref object of RootObj
+      prefix: string
+
+    let
+      db = newDatabase()
+      conn = db.connect()
+
+    proc prefixedScan(info: ReplacementScanInfo, tableName: string,
+                      cfg: ScanConfig) =
+      if tableName.startsWith(cfg.prefix):
+        try:
+          let n = parseInt(tableName[cfg.prefix.len .. ^1]).int64
+          info.setFunctionName("range")
+          info.addParameter(n)
+        except ValueError:
+          discard
+
+    registerReplacementScan(db, prefixedScan, ScanConfig(prefix: "num_"))
+    GC_fullCollect()
+
+    let res = conn.execute(""" SELECT * FROM num_5 """)
+    for chunk in res:
+      let vals = chunk.bindAs(0, DuckType.BigInt).toSeq
+      check vals.len == 5
+      check vals == @[0'i64, 1'i64, 2'i64, 3'i64, 4'i64]
+
+  test "registerReplacementScan macro — pointer param receives ref data":
+    type PtrConfig = ref object of RootObj
+      offset: int
+
+    let
+      db = newDatabase()
+      conn = db.connect()
+
+    proc offsetScan(info: ReplacementScanInfo, tableName: string,
+                    data: pointer) =
+      let cfg = cast[PtrConfig](data)
+      try:
+        let n = parseInt(tableName).int64
+        info.setFunctionName("range")
+        info.addParameter(n + cfg.offset.int64)
+      except ValueError:
+        discard
+
+    registerReplacementScan(db, offsetScan, PtrConfig(offset: 2))
+    GC_fullCollect()
+
+    let res = conn.execute(""" SELECT * FROM "3" """)
+    for chunk in res:
+      let vals = chunk.bindAs(0, DuckType.BigInt).toSeq
+      check vals.len == 5
+      check vals == @[0'i64, 1'i64, 2'i64, 3'i64, 4'i64]
+
+  test "registerReplacementScan macro — compile-time validation":
+    type
+      ConfigA = ref object of RootObj
+        prefix: string
+      ConfigB = ref object of RootObj
+        offset: int
+      ValueData = object of RootObj
+      NoBase = ref object
+
+    proc scan2(info: ReplacementScanInfo, tableName: string) = discard
+    proc scanPtr(info: ReplacementScanInfo, tableName: string,
+                 data: pointer) = discard
+    proc scanA(info: ReplacementScanInfo, tableName: string,
+               data: ConfigA) = discard
+    proc scanValue(info: ReplacementScanInfo, tableName: string,
+                   data: ValueData) = discard
+    proc scanNoBase(info: ReplacementScanInfo, tableName: string,
+                    data: NoBase) = discard
+
+    let db = newDatabase()
+    let a = ConfigA(prefix: "x")
+    let b = ConfigB(offset: 1)
+
+    check not compiles(registerReplacementScan(db, scan2, a))
+    check not compiles(registerReplacementScan(db, scanA, b))
+    check not compiles(registerReplacementScan(db, scanValue, a))
+    check not compiles(registerReplacementScan(db, scanNoBase, a))
+    check not compiles(registerReplacementScan(db, scanA, 42))
+    check compiles(registerReplacementScan(db, scanPtr, a))
+    check compiles(registerReplacementScan(db, scanA, a))
+
   test "Typed addParameter — int64 + string via repeat function":
     let
       db = newDatabase()

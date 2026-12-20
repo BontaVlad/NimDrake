@@ -297,6 +297,12 @@ proc registerImpl*(con: Connection, name: string, source: sink QResult[Streaming
   let mat = materialize(source)
   registerImpl(con, name, mat)
 
+proc registerImpl*(con: Connection, name: string, source: var QResult[Streaming]) =
+  ## Consumes a named streaming result by moving it into `registerImpl`; after
+  ## the call `source` is moved-from. Equivalent to `registerImpl(con, name,
+  ## move source)`.
+  registerImpl(con, name, move source)
+
 # ---------------------------------------------------------------------------
 # register macro — deduce name from variable, overridable via `name=`
 # ---------------------------------------------------------------------------

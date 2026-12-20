@@ -1,128 +1,102 @@
 import nimib, nimibook
 import ../cookbook_theme
 import nimdrake
-import std/strutils
 
 nbInit(theme = useCookbook)
 
-proc stripBlockCode(code: string): string =
-  let lines = code.splitLines()
-  if lines.len == 0 or lines[0].strip != "block:":
-    return code
-  var outLines: seq[string]
-  for i in 1 ..< lines.len:
-    var line = lines[i]
-    if line.startsWith("  "):
-      line = line[2 .. ^1]
-    outLines.add line
-  outLines.join("\n")
-
 nbText: """
-## Installation and First Query
+# Installation
 
-Install NimDrake, make the native DuckDB library available, and run a small
+Install NimDrake, make the native DuckDB library available, and run a first
 query. NimDrake requires Nim 2.0 or later.
 
 ## Install the package
 
-Install the default feature set with Nimble:
+Install NimDrake with Nimble:
 
 ```bash
 nimble install nimdrake
 ```
 
-The install task downloads the supported DuckDB release for the current
-platform. It checks the archive with a fixed SHA-256 digest before extraction.
+The install task downloads the supported DuckDB release for your platform and
+checks it with a fixed SHA-256 digest before extraction. It supports Linux
+(amd64, arm64), macOS (universal), and Windows (amd64, arm64).
 
-The automatic download supports these targets:
-
-* Linux on amd64 or arm64
-* macOS universal
-* Windows on amd64 or arm64
-
-NimDrake stores the library and `duckdb.h` below its `src/include` directory.
-The FFI module adds this directory to the linker and runtime search paths.
+NimDrake stores the library and `duckdb.h` under its `src/include` directory.
+The FFI module adds that directory to the linker and runtime search paths.
 """
 
 nbText: """
 ## Use a system DuckDB library
 
-You can use a system installation instead of the downloaded library. The
-build searches `pkg-config` and standard platform library locations.
+You can use a system DuckDB instead of the downloaded library. The build
+looks for it through `pkg-config` and standard platform library locations.
 
-The C header and native library must come from compatible DuckDB releases.
-An old library can link successfully but lack a symbol that the wrapper uses.
+The C header and the native library must come from compatible DuckDB
+releases. An old library can link but lack a symbol that the wrapper uses.
 
-When you work from a NimDrake source checkout, run this command to download
-the pinned library:
+In a NimDrake source checkout, download the pinned library with:
 
 ```bash
 just fetch-lib
 ```
 
 Do not copy an unrelated `libduckdb` into `src/include`. The checked-in C
-bindings match the DuckDB version declared in `nimdrake.nimble`.
+bindings match the DuckDB version in `nimdrake.nimble`.
 """
 
 nbText: """
 ## Run a smoke query
 
-Keep the `Database` in a variable when the application will create more than
-one connection. A connection also keeps its database alive.
+A connection keeps its database alive, so this one-liner is enough. Keep the
+`Database` in a variable when you want more than one connection.
 """
 
-nbCode:
-  block:
-    let db = newDatabase()
-    let con = db.connect()
+nbCodeInBlock:
+  let db = newDatabase()
+  let con = db.connect()
 
-    let result = con.execute("""
-      SELECT i, i * i AS square
-      FROM range(1, 6) AS t(i)
-      ORDER BY i
-    """)
-
-    echo result
-
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
+  let result = con.execute("""
+    SELECT i, i * i AS square
+    FROM range(1, 6) AS t(i)
+    ORDER BY i
+  """)
+  echo result
 
 nbText: """
-Compile the application with its normal Nim command:
+Compile and run your program with the usual Nim command:
 
 ```bash
 nim c -r app.nim
 ```
 
-The first successful query confirms these parts:
-
-1. Nim can find the `nimdrake` package.
-2. The linker can find the DuckDB library.
-3. The runtime loader can open that library.
-4. The wrapper and library can execute a query.
+A successful query confirms four things: Nim finds the package, the linker
+finds DuckDB, the loader opens it at run time, and the wrapper can execute
+SQL.
 """
 
 nbText: """
 ## Install optional features
 
-Use Nimble's declarative parser when you select a feature:
+Use Nimble's declarative parser to select a feature:
 
 ```bash
 nimble install nimdrake --parser:declarative --features:arrow
 nimble install nimdrake --parser:declarative --features:tensor
 ```
 
-The Arrow feature also requires `arrow-glib`, `arrow-dataset-glib`, and
-`parquet-glib`. `pkg-config` must find all three libraries.
+The `arrow` feature also needs `arrow-glib`, `arrow-dataset-glib`, and
+`parquet-glib`, all found by `pkg-config`. The `tensor` feature installs
+Arraymancer and adds `registerTensor`.
 
-The tensor feature installs Arraymancer and adds `registerTensor`. Do not
-enable optional features that the application does not use. Each feature adds
-compile-time and native dependency requirements.
+Enable only the features you use. Each one adds compile-time and native
+dependencies.
 """
 
 nbText: """
 ## Build the cookbook and tests
 
-Install the development feature when you work on NimDrake itself:
+Install the `dev` feature when you work on NimDrake itself:
 
 ```bash
 nimble install nimdrake --parser:declarative --features:dev
@@ -130,8 +104,8 @@ just test
 just cookbook
 ```
 
-The cookbook build compiles and runs each executable example. A successful
-HTML render alone is not sufficient because code output is part of the book.
+The cookbook build compiles and runs every example. Rendering the HTML is not
+enough, because the code output is part of the book.
 """
 
 nbSave

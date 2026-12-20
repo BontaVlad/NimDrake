@@ -28,10 +28,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Built on macOS so the Arrow cookbook chapter runs and its output is
+  # published: Homebrew ships a current apache-arrow-glib, while Ubuntu runners
+  # lack the GLib 2.86 that narrow needs (see the `arrow` job in tests.yml).
   build:
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
+    env:
+      NIMBLE_USE_SYSTEM_NIM: "1"
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install Arrow GLib and PCRE
+        run: |
+          brew install apache-arrow-glib pkg-config pcre
+          echo "PKG_CONFIG_PATH=$(brew --prefix libffi)/lib/pkgconfig" >> "$GITHUB_ENV"
+          # nimib loads libpcre at runtime; Homebrew's lib dir is not on the
+          # default dyld search path on Apple Silicon.
+          echo "DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix)/lib:/usr/local/lib:/usr/lib" >> "$GITHUB_ENV"
 
       - name: Install DuckDB
         uses: ./.github/actions/install-duckdb
@@ -45,15 +58,14 @@ jobs:
 
       - name: Install cookbook dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libpcre3
           nimble install -y --useSystemNim nimibook
+          nimble install -y --useSystemNim --parser:declarative --features:arrow
 
       - name: Install just
         uses: extractions/setup-just@v2
 
-      - name: Build cookbook (runs every snippet)
-        run: just cookbook
+      - name: Build cookbook with Arrow (runs every snippet)
+        run: just cookbook-arrow
 
       - name: Generate API docs
         run: |

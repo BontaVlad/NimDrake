@@ -26,8 +26,8 @@
 ## .. note:: A `Statement`, `PendingQueryResult`, and `Appender` each own a
 ##   DuckDB handle and must never outlive their `Connection`. Copying an
 ##   `Appender` is a compile error.
-import std/[strformat, enumerate, times, options, json]
-import /[ffi, types, database, qresult, codec, complex, exceptions]
+import std/[strformat, strutils, enumerate, times, options, json, tables, macros]
+import /[ffi, types, database, qresult, codec, complex, catalog, exceptions]
 
 runnableExamples:
   import std/sequtils
@@ -72,10 +72,11 @@ type
     tpy*: DuckType
 
   PendingState* {.pure.} = enum ## Outcome of one `step` on a pending query.
-    Ready          ## At least one task ran; more remain.
-    NotReady       ## No task ran this step; try again later.
+    Ready          ## Execution is done; collect the result with `executeStreaming`.
+    NotReady       ## Work remains; call `step` again.
     Error          ## The pending query failed; see `error`.
-    NoTasksAvailable ## The query finished; collect via `executeStreaming`.
+    NoTasksAvailable ## Not done, but no task is free right now (other
+                     ## threads are busy); call `step` again later.
 
 converter toBase*(a: ptr Appender): ptr duckdbappender =
   ## Adapts an `Appender` to the underlying duckdb handle for FFI calls.
@@ -383,6 +384,16 @@ template append*(appender: Appender, val: string): untyped =
   checkAppender(duckdb_append_varchar_length(appender, val.cstring, val.len.idx_t),
     appender, "Failed to append string value: " & val)
 
+template append*(appender: Appender, val: DecimalType): untyped =
+  ## Appends a `DecimalType` as its decimal text via VARCHAR; DuckDB casts
+  ## the text to the target column and rounds it to a `DECIMAL` column's
+  ## scale (for example `12.345` into `DECIMAL(10, 2)` becomes `12.35`).
+  ## Into a non-DECIMAL column the text is cast to that column's type.
+  let text = $val
+  checkAppender(
+    duckdb_append_varchar_length(appender, text.cstring, text.len.idx_t),
+    appender, "Failed to append decimal value: " & text)
+
 template append*(appender: Appender, val: Uuid): untyped =
   ## Appends a UUID through its canonical text representation. The current
   ## DuckDB C API does not expose a typed appender for UUID values.
@@ -628,9 +639,11 @@ proc isFinished*(state: PendingState): bool {.inline.} =
   duckdb_pending_execution_is_finished(cast[duckdb_pending_state](state))
 
 proc newPendingResult*(statement: Statement): PendingQueryResult =
-  ## Wraps `statement` for step-by-step execution. Create it, then call
-  ## `step` repeatedly until `isFinished`, and finally collect the result
-  ## with `executeStreaming`.
+  ## Wraps `statement` for step-by-step, non-streaming execution: call `step`
+  ## until `isFinished`. There is no API yet to collect its rows —
+  ## `executeStreaming(pending)` rejects a non-streaming pending result. To
+  ## step through a query and then read its rows, use
+  ## `newPendingStreamingResult` instead.
   result = PendingQueryResult(nil)
   check(
     duckdbPendingPrepared(statement, result.addr),
@@ -721,16 +734,190 @@ proc newChunkBuilder*(appender: Appender): ChunkBuilder =
   ## convenient front-end for `newDataChunk`.
   result = newChunkBuilder(newDataChunk(appender))
 
+func fieldNeedsSchema(T: typedesc): bool =
+  ## Compile-time check: true when appending a field of type `T` needs the
+  ## schema-aware `NimValue` path (nested containers, structs, or maps), false
+  ## when a direct scalar appender overload exists.
+  when T is Option:
+    type Inner = typeof(default(T).get())
+    fieldNeedsSchema(Inner)
+  elif T is seq[byte] or T is string:
+    false
+  elif T is DecimalType:
+    false
+  elif T is seq or T is Table or T is OrderedTable or T is tuple:
+    true
+  elif T is object:
+    const kind = toDuckType(T)
+    kind == DuckType.Invalid
+  else:
+    false
+
+func rowNeedsSchema[T](_: typedesc[T]): bool =
+  ## Compile-time check: true when any field of row type `T` needs the
+  ## schema-aware path.
+  when T is tuple or T is object:
+    var probe: T
+    for _, field in fieldPairs(probe):
+      when fieldNeedsSchema(typeof(field)):
+        return true
+  false
+
+proc appenderColumnTypes(appender: Appender): seq[LogicalType] =
+  ## The appender's target column logical types, in table order.
+  for column in columns(appender):
+    result.add column.tpy
+
+proc appendRowFields[T: Values](appender: var Appender, row: T,
+    targetTypes: seq[LogicalType]) =
+  ## Appends each field of `row` in order: scalars go through the direct typed
+  ## appender overloads, nested fields convert with `toNimValue` and the
+  ## target column's logical type. Used for positional tuple rows and for
+  ## object rows whose field order matches the table columns.
+  var index = 0
+  for value in row.fields:
+    when fieldNeedsSchema(typeof(value)):
+      if index >= targetTypes.len:
+        raise newException(ValueError, "appendRows column count mismatch")
+      appender.append(toNimValue(value), targetTypes[index])
+    else:
+      appender.append(value)
+    inc index
+
+template appendRowField(appender: Appender, field: untyped,
+    targetTypes: untyped, column: untyped) =
+  ## Appends one object field for table column `column`.
+  when fieldNeedsSchema(typeof(field)):
+    appender.append(toNimValue(field), targetTypes[column])
+  else:
+    appender.append(field)
+
+macro appendObjectFieldByIndex(appender: typed, row: typed,
+    fieldIndex: typed, targetTypes: typed, column: typed): untyped =
+  ## Dispatches to field `fieldIndex` of the object `row` with a compile-time
+  ## `case` over its fields, so the per-row path does no string lookup.
+  let impl = row.getTypeInst.getTypeImpl
+  if impl.kind != nnkObjectTy:
+    error("appendRows expects an object type", row)
+  let appendTpl = bindSym"appendRowField"
+  var caseStmt = nnkCaseStmt.newTree(fieldIndex)
+  var index = 0
+  for defs in impl[2]:
+    if defs.kind == nnkIdentDefs:
+      for j in 0 ..< defs.len - 2:
+        let access = newDotExpr(row, defs[j])
+        caseStmt.add nnkOfBranch.newTree(newLit(index),
+          newCall(appendTpl, appender, access, targetTypes, column))
+        inc index
+  caseStmt.add nnkElse.newTree(
+    quote do:
+      raise newException(ValueError, "appendRows: field index out of range"))
+  result = caseStmt
+
+proc objectFieldNames(T: typedesc): seq[string] =
+  ## Names of `T`'s fields in declaration order.
+  var probe: T
+  for name, _ in fieldPairs(probe):
+    result.add name
+
+proc findColumnField(fieldNames: openArray[string], columnName,
+    table: string): int =
+  ## Finds the field matching `columnName`: exact match first, then a
+  ## case-insensitive fallback; raises `ValueError` when several fields match
+  ## equally well (same rule as `struct_mapping.findField`).
+  result = -1
+  for index, name in fieldNames:
+    if name == columnName:
+      if result >= 0:
+        raise newException(ValueError,
+          "ambiguous field for column '" & columnName &
+          "' in appendRows to table '" & table & "'")
+      result = index
+  if result >= 0:
+    return
+
+  for index, name in fieldNames:
+    if cmpIgnoreCase(name, columnName) == 0:
+      if result >= 0:
+        raise newException(ValueError,
+          "ambiguous case-insensitive field for column '" & columnName &
+          "' in appendRows to table '" & table & "'")
+      result = index
+
+type
+  AppendPlan = object
+    ## Per-call mapping from table columns to object fields (or positional
+    ## tuple fields), plus cached target column types when needed.
+    identity: bool           ## True when fields already align with columns.
+    columnFields: seq[int]   ## Object rows: column -> field index, -1 = DEFAULT.
+    targetTypes: seq[LogicalType]
+
+proc prepareAppendPlan[T: Values](con: Connection, table: string,
+    appender: Appender): AppendPlan =
+  ## Validates and plans the field-to-column mapping once per call, before any
+  ## row is consumed. Object rows match columns by name; tuple rows stay
+  ## positional. Raises `ValueError` on an extra field or an ambiguous match.
+  when rowNeedsSchema(T):
+    result.targetTypes = appenderColumnTypes(appender)
+  when T is object:
+    let fields = objectFieldNames(T)
+    let td = newTableDescription(con, table)
+    let nCols = td.columnCount
+    result.columnFields = newSeq[int](nCols)
+    var used = newSeq[bool](fields.len)
+    result.identity = nCols == fields.len
+    for col in 0 ..< nCols:
+      let fieldIndex = findColumnField(fields, td.columnName(col), table)
+      result.columnFields[col] = fieldIndex
+      if fieldIndex >= 0:
+        used[fieldIndex] = true
+      if fieldIndex != col:
+        result.identity = false
+    for fieldIndex, wasUsed in used:
+      if not wasUsed:
+        raise newException(ValueError,
+          "appendRows: field '" & fields[fieldIndex] &
+          "' has no matching column in table '" & table & "'")
+  else:
+    result.identity = true
+
+proc appendRowByPlan[T: Values](appender: var Appender, row: T,
+    plan: AppendPlan) =
+  ## Appends one row according to the prepared plan. The identity fast path
+  ## runs the original positional per-row code.
+  when T is object:
+    if plan.identity:
+      appendRowFields(appender, row, plan.targetTypes)
+    else:
+      for column in 0 ..< plan.columnFields.len:
+        let fieldIndex = plan.columnFields[column]
+        if fieldIndex < 0:
+          appender.append()   # column DEFAULT (NULL when none is declared)
+        else:
+          appendObjectFieldByIndex(appender, row, fieldIndex,
+            plan.targetTypes, column)
+  else:
+    appendRowFields(appender, row, plan.targetTypes)
+
 proc appendRows*[T: Values](con: Connection, table: string, ent: openArray[T]) =
   ## Appends tuple or object rows from an `openArray`.
   ##
   ## Each row is consumed immediately through the typed appender overloads;
   ## the appender does not retain the caller's row storage. `Option` fields map
-  ## to values or NULL through `append(Option[T])`.
+  ## to values or NULL through `append(Option[T])`. `DecimalType` fields use
+  ## the direct decimal appender overload. Nested fields (`seq[T]`, objects,
+  ## tuples, `Table`/`OrderedTable`, and `Option` of them) are converted with
+  ## `toNimValue` and appended using the target column's logical type.
+  ##
+  ## Object rows match table columns by name (exact first, then
+  ## case-insensitive). A table column without a matching field receives its
+  ## DEFAULT (NULL when none is declared); an object field without a matching
+  ## column raises `ValueError` before any row is appended. Tuple rows (named
+  ## or anonymous) are matched positionally.
   var appender = newAppender(con, table)
+  let plan = prepareAppendPlan[T](con, table, appender)
   for row in ent:
-    for value in row.fields:
-      appender.append(value)
+    appendRowByPlan(appender, row, plan)
     appender.endRow()
   appender.flush()
 
@@ -739,11 +926,17 @@ proc appendRows*[T: Values](
   ## Appends tuple or object rows produced by an iterator.
   ##
   ## Rows are consumed one at a time and are not retained after the appender
-  ## accepts them. Use `Option` fields for nullable columns.
+  ## accepts them. Use `Option` fields for nullable columns. Nested fields are
+  ## supported the same way as in the `openArray` overload.
+  ##
+  ## Object rows match columns by name (exact first, then case-insensitive);
+  ## missing columns get their DEFAULT, extra fields raise `ValueError` (the
+  ## plan is validated before the first row is consumed), and tuples are
+  ## positional.
   var appender = newAppender(con, table)
-  for row in rows:
-    for value in row.fields:
-      appender.append(value)
+  let plan = prepareAppendPlan[T](con, table, appender)
+  for row in rows():
+    appendRowByPlan(appender, row, plan)
     appender.endRow()
   appender.flush()
 
@@ -754,11 +947,16 @@ proc appendRows*[T: Values](
   ##
   ## The callback receives an emitter and may produce rows lazily. The emitter
   ## consumes each row immediately; neither the callback nor the appender
-  ## retains caller-owned row storage after emission.
+  ## retains caller-owned row storage after emission. Nested fields are
+  ## supported the same way as in the `openArray` overload.
+  ##
+  ## Object rows match columns by name (exact first, then case-insensitive);
+  ## missing columns get their DEFAULT, extra fields raise `ValueError` (the
+  ## plan is validated before the callback runs), and tuples are positional.
   var appender = newAppender(con, table)
+  let plan = prepareAppendPlan[T](con, table, appender)
   let emit = proc(row: T) {.closure.} =
-    for value in row.fields:
-      appender.append(value)
+    appendRowByPlan(appender, row, plan)
     appender.endRow()
   produce(emit)
   appender.flush()
