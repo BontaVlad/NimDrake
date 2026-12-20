@@ -2,268 +2,255 @@ import nimib, nimibook
 import ../cookbook_theme
 import nimdrake
 import std/tables
-import std/strutils
+
 nbInit(theme = useCookbook)
 
-proc stripBlockCode(code: string): string =
-  let lines = code.splitLines()
-  if lines.len == 0 or lines[0].strip != "block:":
-    return code
-  var outLines: seq[string]
-  for i in 1 ..< lines.len:
-    var l = lines[i]
-    if l.startsWith("  "):
-      l = l[2 .. ^1]
-    outLines.add l
-  outLines.join("\n")
-
 nbText: """
-## Complex Types
+# Lists, Structs and Maps
 
-Working with lists, structs, maps, and other nested types.
-
-```nim
-import nimdrake
-```
+Read and write nested DuckDB values: `LIST`, `STRUCT`, `MAP`, `ARRAY` and
+`UNION`. Start with object mapping; use typed column views or `NimValue` when
+the column shape is dynamic or known only at runtime.
 """
 
 nbText: """
-## Query list (array) values
+## Map lists and structs into objects
 
-Access list elements via `listChild` and `listEntry`:
+For a known row shape, `toSeq(T)` and `rows(T)` handle list and struct fields
+directly. Link the fields by name as described in
+[Objects and Rows](struct_mapping.html).
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute("SELECT [10, 20, 30] AS nums")
+nbCodeInBlock:
+  type Item = object
+    sku: string
+    qty: int32
+  type Order = object
+    id: int64
+    tags: seq[string]
+    item: Item
 
-    for chunk in r:
-      let listCol = chunk.vector(0).bindAs DuckType.List
-      let child = listCol.listChild().bindAs DuckType.Integer
-      let (offset, length) = listCol.listEntry(0)
-      for j in int(offset) ..< int(offset + length):
-        echo child[j]
+  let con = newDatabase().connect()
+  let order = con.execute("""
+    SELECT 1::BIGINT AS id, ['rush', 'gift'] AS tags,
+      {'sku': 'A1', 'qty': 2::INTEGER} AS item
+  """).toSeq(Order)[0]
 
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
+  echo order.id, " ", order.tags, " ", order.item.sku, " x", order.item.qty
+
 nbText: """
-## Query map values
-
-Access map keys and values:
-"""
-
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute("""
-      SELECT {'x': 1, 'y': 2}::MAP(VARCHAR, INTEGER) AS mp
-    """)
-
-    for chunk in r:
-      let mapCol = chunk.vector(0).bindAs DuckType.Map
-      echo "Key type: ", $mapCol.mapKeyType()
-      echo "Value type: ", $mapCol.mapValueType()
-
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
-nbText: """
-## Query struct values
-
-Access struct fields by name:
-"""
-
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute("SELECT {'name': 'Alice', 'age': 30}::STRUCT(name VARCHAR, age INTEGER)")
-
-    for chunk in r:
-      let s = chunk.vector(0).bindAs DuckType.Struct
-      let nameChild = s.structChild("name").bindAs DuckType.Varchar
-      let ageChild = s.structChild("age").bindAs DuckType.Integer
-      echo nameChild[0], " is ", ageChild[0], " years old"
-
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
-nbText: """
-## Recursive materialization with NimValue
-
-For ad-hoc queries where schema is unknown at compile time:
-"""
-
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute("SELECT [1, 2, 3] AS nums, {'k': 'v'}::MAP(VARCHAR, VARCHAR) AS mp")
-
-    let nv = r.scalar
-    echo "NimValue kind: ", nv.kind
-
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
-nbText: """
-## Typed container views — bindAs seq, Table, OrderedTable
-
-For hot paths where the column shape is known at compile time, pass the
-expected Nim container type to `bindAs` and get a typed view. The view caches
-its child vectors once per column, so a loop does not repeat the child lookup.
-
-There are two different operations:
-
-* Indexing a row, such as `lv[0]`, creates a Nim container.
-* Borrowing a row, such as `lv.borrowList(0)`, reads the DuckDB buffers without
-  allocating a container.
+`seq` fields map to `LIST` columns and nested objects map to `STRUCT`. Maps and
+unions need the typed views below.
 """
 
 nbText: """
-### List → `bindAs seq[T]`
+## Walk a value of unknown shape with NimValue
+
+`scalar()` returns the first cell of column 0 as a `NimValue`. Use
+`toNimValue(chunk.vector(i), row)` when you need a specific cell, or
+`toNimValues(chunk.vector(i))` for a whole column. A `NimValue` is one tagged
+object whose `kind` says which field holds the data.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute("SELECT [10, 20, 30] AS nums")
+nbCodeInBlock:
+  let con = newDatabase().connect()
 
-    for chunk in r:
-      let lv = chunk.vector(0).bindAs seq[int32]
-      echo lv[0]              # @[10, 20, 30]
-      for x in lv.borrowList(0):  # zero-copy SliceView read
-        echo x
+  let doc = con.execute("SELECT {'name': 'Ada', 'scores': [10, 20]} AS doc").scalar()
+  echo doc.kind
+  for (key, value) in doc.fields:
+    echo key, " [", value.kind, "] = ", value
 
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
+  let attrs = con.execute("SELECT MAP {'x': 1, 'y': 2} AS m").scalar()
+  for (k, v) in attrs.mapVal:
+    echo k.strVal, " -> ", v.intVal
+
+  for chunk in con.execute("SELECT [10, 20] AS xs"):
+    echo chunk.vector(0).toNimValue(0).kind
+
 nbText: """
-### Map → `bindAs Table[K,V]` / `bindAs OrderedTable[K,V]`
+## Read lists as seqs
+
+`bindAs(seq[T])` returns a `ListView` for a `LIST` column. Index it by row to
+build a Nim `seq`, or call `borrowList(row)` for a zero-copy view into the
+chunk.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute("SELECT MAP(['a','b'], [10, 20]) AS mp")
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  for chunk in con.execute("SELECT [10, 20, 30] AS nums"):
+    let nums = chunk.vector(0).bindAs(seq[int32])
+    echo nums[0]
+    let view = nums.borrowList(0)
+    echo view.len, " first=", view[0]
 
-    for chunk in r:
-      let mv = chunk.vector(0).bindAs OrderedTable[string, int32]
-      echo mv[0]             # {"a": 10, "b": 20}  (allocating OrderedTable)
-      let row = mv.borrowMap(0)  # zero-copy MapRowView
-      echo row["a"]          # 10
-      echo row.getOrDefault("z", -1)   # -1
-      for k, v in row.pairs:
-        echo k, " -> ", v
-
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-### Array → `bindAsArray(kt)`
+## Read maps as tables
+
+Map columns bind to `OrderedTable[K, V]` or `Table[K, V]`. `borrowMap(row)`
+returns a zero-copy `MapRowView` with `[]`, `contains`, `getOrDefault`,
+`pairs`, `keys` and `values`.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute("SELECT ARRAY[1, 2, 3]::INT[3] AS arr")
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  for chunk in con.execute("SELECT MAP(['a', 'b'], [10, 20]) AS m"):
+    let m = chunk.vector(0).bindAs(OrderedTable[string, int32])
+    echo m[0]
+    let view = m.borrowMap(0)
+    echo view["a"], " ", view["b"]
 
-    for chunk in r:
-      let av = chunk.vector(0).bindAsArray(DuckType.Integer)
-      echo av.arraySize      # 3
-      echo av[0]             # @[1, 2, 3]
-      for x in av.borrowArray(0): echo x   # zero-copy SliceView
-
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-### Struct — cached static-kind field overload
+## Read fixed-size arrays
 
-Structs have heterogeneous fields, so there's no `bindAs(Tuple[...])`
-(see `Vector[DuckType.Struct].[]` below for an alternative). Use the
-cached `structChild(name, kt)` overload to bind a single field's child
-vector once:
+`ARRAY` columns bind with `bindAsArray(childKind)`. The view reports
+`arraySize` and supports indexed rows and `borrowArray(row)`.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute(
-      "SELECT {'name': 'Alice', 'age': 30}::STRUCT(name VARCHAR, age INTEGER) AS s"
-    )
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  for chunk in con.execute("SELECT ARRAY[1, 2, 3]::INT[3] AS arr"):
+    let arr = chunk.vector(0).bindAsArray(DuckType.Integer)
+    echo arr.arraySize, " ", arr[0]
+    let view = arr.borrowArray(0)
+    echo view.len, " ", view[2]
 
-    for chunk in r:
-      let s = chunk.vector(0).bindAs DuckType.Struct
-      let nameChild = s.structChild("name", DuckType.Varchar)
-      let ageChild = s.structChild("age", DuckType.Integer)
-      echo nameChild[0], " is ", ageChild[0], " years old"
-
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-### Struct / Union element access via NimValue
+## Read struct fields by name
 
-For ad-hoc field access, `Vector[DuckType.Struct].[]` returns a
-`seq[(string, NimValue)]` and `Vector[DuckType.Union].[]` returns
-`(string, NimValue)`:
+Bind a `STRUCT` column with `bindAs(DuckType.Struct)` and reach its children
+with `structChild(name, kind)`. The cache overload binds the child vector once
+per chunk; call it outside the row loop. Omit the kind to get a type-erased
+`ColumnView`.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute("SELECT {'a': 100, 'b': 'hello'} AS s")
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  for chunk in con.execute(
+      "SELECT {'name': 'Alice', 'age': 30}::STRUCT(name VARCHAR, age INTEGER) AS s"):
+    let s = chunk.vector(0).bindAs(DuckType.Struct)
+    let nameCol = s.structChild("name", DuckType.Varchar)
+    let ageCol = s.structChild("age", DuckType.Integer)
+    echo nameCol[0], " is ", ageCol[0]
 
-    for chunk in r:
-      let s = chunk.vector(0).bindAs DuckType.Struct
-      for (name, val) in s[0]:
-        echo name, " = ", $val
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-### Union values
+## Read union values
 
-A union holds exactly one member — `toUnion` gives the tag name and value:
+`toUnion` turns a `UNION` column into one `(memberName, NimValue)` pair per
+row; index the bound union vector for a single row.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute("SELECT union_value(num := 99)")
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  for chunk in con.execute("SELECT union_value(num := 99) AS v"):
+    let v = chunk.vector(0).bindAs(DuckType.Union)
+    for (name, value) in toUnion(v):
+      echo name, " = ", value
 
-    for chunk in r:
-      let v = chunk.vector(0).bindAs DuckType.Union
-      for (name, val) in toUnion(v):
-        echo name, " = ", $val
-
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-## Nested structures with toNimValue
+## Read strings and blobs without copying
 
-`toNimValue(cv, i)` recursively materializes arbitrarily nested values —
-lists of structs, structs containing lists, maps of lists:
+`borrow` and `borrowItems` return views into DuckDB's buffers instead of
+allocating a Nim string or blob per cell. Use them in hot loops that consume
+each value before moving on; a view is valid only while its chunk is alive.
+For `DECIMAL` and `UUID`, `borrowDecimal` and `borrowUuid` skip the wrapper
+allocation.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute("SELECT [{'a': 1, 'b': 2}, {'a': 3, 'b': 4}]")
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  for chunk in con.execute("SELECT 'hello' AS word UNION ALL SELECT 'world'"):
+    let words = chunk.vector(0).bindAs(DuckType.Varchar)
+    for i in 0 ..< words.len:
+      let cell = words.borrow(i)
+      echo cell.len, " ", cell.toString
 
-    for chunk in r:
-      let nv = chunk.vector(0).toNimValue(0)
-      echo "kind: ", nv.kind
-      for (name, child) in nv.listVal[0].fields:
-        echo name, " = ", $child
-
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-## Convenience materializers: toList and toMap
+## Materialize whole columns with toList and toMap
 
-`toList[kt]` and `toMap[K, V]` materialize whole columns of lists or maps
-into Nim `seq`s:
+`toList[childKind]` and `toMap[keyKind, valueKind]` turn a whole `LIST` or
+`MAP` column into sequences of Nim containers. They need a non-complex child
+kind; use `toNimValue` for nested complex children.
 """
 
-nbCode:
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute("""
-      SELECT [seq, seq + 1, seq + 2] FROM generate_series(1, 3) AS t(seq)
-    """)
+nbCodeInBlock:
+  let con = newDatabase().connect()
 
-    for chunk in r:
-      let lst = toList[DuckType.BigInt](chunk.bindAs(0, DuckType.List))
-      echo lst
+  for chunk in con.execute(
+      "SELECT [seq, seq + 1, seq + 2] FROM generate_series(1, 3) AS t(seq)"):
+    let listCol = chunk.bindAs(0, DuckType.List)
+    echo toList[DuckType.BigInt](listCol)
 
-  block:
-    let con = newDatabase().connect()
-    let r = con.execute("SELECT MAP(['a', 'b'], [10, 20])")
+  for chunk in con.execute("SELECT MAP(['a', 'b'], [10, 20])"):
+    let mapCol = chunk.bindAs(0, DuckType.Map)
+    echo toMap[DuckType.Varchar, DuckType.Integer](mapCol)
 
-    for chunk in r:
-      let mp = toMap[DuckType.Varchar, DuckType.Integer](chunk.bindAs(0, DuckType.Map))
-      echo mp
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
+nbText: """
+## Write nested values into a table
+
+The easy path is typed `appendRows` with an object: `seq[T]`, object and tuple
+fields map to LIST and STRUCT columns, and `Table`/`OrderedTable` fields map to
+MAP. `createTable` creates the matching LIST and STRUCT columns from the type.
+"""
+
+nbCodeInBlock:
+  type Info = object
+    a: int64
+    ok: bool
+
+  type Doc = object
+    tags: seq[string]
+    info: Info
+
+  let con = newDatabase().connect()
+  con.createTable("doc", Doc)
+  con.appendRows("doc", @[
+    Doc(tags: @["x", "y"], info: Info(a: 7, ok: true)),
+  ])
+
+  let doc = con.execute("SELECT * FROM doc").toSeq(Doc)[0]
+  echo doc.tags, " ", doc.info.a, " ", doc.info.ok
+
+nbText: """
+When the shape is dynamic, write `seq[seq[NimValue]]` rows instead: each value
+is filled from the target column's schema, so lists, structs, maps, enums and
+unions work. SQL literals such as `['a']` and `{'a': 1}` also insert nested
+values directly.
+"""
+
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  con.execute("CREATE TABLE doc (tags VARCHAR[], info STRUCT(a BIGINT, ok BOOLEAN))")
+
+  let row = @[
+    NimValue(kind: nvList, listVal: @[
+      NimValue(kind: nvString, strVal: "x"),
+      NimValue(kind: nvString, strVal: "y"),
+    ]),
+    NimValue(kind: nvStruct, fields: @[
+      ("a", NimValue(kind: nvInt, intVal: 7)),
+      ("ok", NimValue(kind: nvBool, boolVal: true)),
+    ]),
+  ]
+  con.appendRows("doc", @[row])
+
+  for chunk in con.execute("SELECT * FROM doc"):
+    echo chunk.vector(0).toNimValue(0), " ", chunk.vector(1).toNimValue(0)
+
+nbText: """
+## Under the hood: listEntry and listChild
+
+`listEntry(row)` returns the `(offset, length)` slice of the child vector for
+one row, and `listChild()` returns that child vector. The typed views above
+call these helpers once per chunk; use them directly only in low-level code.
+"""
+
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  for chunk in con.execute("SELECT [10, 20, 30] AS nums"):
+    let listCol = chunk.vector(0).bindAs(DuckType.List)
+    let child = listCol.listChild().bindAs(DuckType.Integer)
+    let (offset, length) = listCol.listEntry(0)
+    for j in int(offset) ..< int(offset + length):
+      echo child[j]
+
 nbSave

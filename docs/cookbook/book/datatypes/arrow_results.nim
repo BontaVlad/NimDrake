@@ -1,6 +1,5 @@
 import nimib, nimibook
 import ../cookbook_theme
-import std/strutils
 
 when defined(features.nimdrake.arrow):
   import nimdrake
@@ -8,160 +7,146 @@ when defined(features.nimdrake.arrow):
 
 nbInit(theme = useCookbook)
 
-proc stripBlockCode(code: string): string =
-  let lines = code.splitLines()
-  if lines.len == 0 or lines[0].strip != "block:":
-    return code
-  var outLines: seq[string]
-  for i in 1 ..< lines.len:
-    var line = lines[i]
-    if line.startsWith("  "):
-      line = line[2 .. ^1]
-    outLines.add line
-  outLines.join("\n")
-
 nbText: """
-## Arrow Results
+# Arrow Interop
 
-Move query results between NimDrake and the Apache Arrow ecosystem.
-
-NimDrake's Arrow integration is optional. It uses the Arrow C Data Interface
-and the [`narrow`](https://github.com/BontaVlad/narrow) Nim package.
-
-Install the feature and the Arrow GLib development libraries before compiling:
+NimDrake can export query results as Apache Arrow record batches or tables
+through the Arrow C Data Interface and the
+[`narrow`](https://github.com/BontaVlad/narrow) package. This is an optional
+feature. Install it with the `arrow` feature, or pass
+`-d:features.nimdrake.arrow` when building from source, and import both
+packages:
 
 ```bash
 nimble install nimdrake --parser:declarative --features:arrow
 ```
-
-Then import both packages:
 
 ```nim
 import nimdrake
 import narrow
 ```
 
-Use `toArrowStream` when the consumer can process record batches as they arrive.
-Use `toArrowTable` when the consumer needs one in-memory Arrow table.
-The stream path preserves chunk boundaries. The table path consumes all rows.
+Use Arrow when the next library already consumes Arrow data. Converting a
+small result does not make a query faster by itself.
 """
 
 nbText: """
 ## Stream record batches
 
-Keep the query streaming while exporting each DuckDB chunk as an Arrow
-`RecordBatch`. The example also shows Arrow schema names and null handling.
-"""
-
-nbText: """
-```nim
-let con = newDatabase().connect()
-let stmt = con.newStatement(
-  "SELECT seq::BIGINT AS id, " &
-  "CASE WHEN seq % 2 = 0 THEN seq::BIGINT ELSE NULL END AS maybe_id " &
-  "FROM generate_series(1, 6000) AS t(seq)")
-
-var rows = 0'i64
-var batches = 0
-var nulls = 0
-for batch in con.executeStreaming(stmt).toArrowStream():
-  inc batches
-  rows += batch.nRows
-  let ids = batch[0, int64]
-  let maybeIds = batch[1, int64]
-  for i in 0 ..< maybeIds.len:
-    if maybeIds.isNull(i):
-      inc nulls
-  echo batch.getColumnName(0), " first=", ids[0]
-
-echo "batches: ", batches, " rows: ", rows, " nulls: ", nulls
-```
+`toArrowStream` keeps the query streaming and yields one Arrow `RecordBatch`
+per DuckDB chunk. The example reads column names, values, and NULL flags from
+the batches.
 """
 
 when defined(features.nimdrake.arrow):
-  nbCode:
-    block:
-      let con = newDatabase().connect()
-      let stmt = con.newStatement("""
-        SELECT
-          seq::BIGINT AS id,
-          CASE WHEN seq % 2 = 0 THEN seq::BIGINT ELSE NULL END AS maybe_id
-        FROM generate_series(1, 6000) AS t(seq)
-      """)
+  nbCodeInBlock:
+    let con = newDatabase().connect()
+    let stmt = con.newStatement(
+      "SELECT seq::BIGINT AS id, " &
+      "CASE WHEN seq % 2 = 0 THEN seq::BIGINT ELSE NULL END AS maybe_id " &
+      "FROM generate_series(1, 6000) AS t(seq)")
 
-      var rows = 0'i64
-      var batches = 0
-      var nulls = 0
-      for batch in con.executeStreaming(stmt).toArrowStream():
-        inc batches
-        rows += batch.nRows
-        let ids = batch[0, int64]
-        let maybeIds = batch[1, int64]
-        for i in 0 ..< maybeIds.len:
-          if maybeIds.isNull(i):
-            inc nulls
-        echo batch.getColumnName(0), " first=", ids[0]
+    var rows = 0'i64
+    var batches = 0
+    var nulls = 0
+    var firstId = 0'i64
+    for batch in con.executeStreaming(stmt).toArrowStream():
+      if batches == 0:
+        firstId = batch[0, int64][0]
+      inc batches
+      rows += batch.nRows
+      let maybeIds = batch[1, int64]
+      for i in 0 ..< maybeIds.len:
+        if maybeIds.isNull(i):
+          inc nulls
 
-      echo "batches: ", batches, " rows: ", rows, " nulls: ", nulls
+    echo "batches: ", batches, " rows: ", rows,
+      " nulls: ", nulls, " first id: ", firstId
+else:
+  nbText: """
+  ```nim
+  let con = newDatabase().connect()
+  let stmt = con.newStatement(
+    "SELECT seq::BIGINT AS id, " &
+    "CASE WHEN seq % 2 = 0 THEN seq::BIGINT ELSE NULL END AS maybe_id " &
+    "FROM generate_series(1, 6000) AS t(seq)")
 
-  nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
+  var rows = 0'i64
+  var batches = 0
+  var nulls = 0
+  var firstId = 0'i64
+  for batch in con.executeStreaming(stmt).toArrowStream():
+    if batches == 0:
+      firstId = batch[0, int64][0]
+    inc batches
+    rows += batch.nRows
+    let maybeIds = batch[1, int64]
+    for i in 0 ..< maybeIds.len:
+      if maybeIds.isNull(i):
+        inc nulls
+
+  echo "batches: ", batches, " rows: ", rows,
+    " nulls: ", nulls, " first id: ", firstId
+  ```
+  """
+
+nbText: """
+`toArrowStream` preserves DuckDB's chunk boundaries; the number of batches
+depends on DuckDB's vector size. Rows stay in the stream, so memory use is
+bounded by one chunk at a time.
+"""
 
 nbText: """
 ## Materialize an Arrow table and query it again
 
-Use `toArrowTable` for a result that must be passed to another Arrow API or
-held for later work. The table owns all of its record batches.
-
-NimDrake can also scan that table again. Register the table as a view with
-`newMaterialized`, then use ordinary SQL for filtering and projection.
-"""
-
-nbText: """
-```nim
-let con = newDatabase().connect()
-let stmt = con.newStatement(
-  "SELECT seq::BIGINT AS id, ('item_' || seq::VARCHAR) AS label " &
-  "FROM generate_series(1, 3) AS t(seq)")
-
-let arrowTable = con.executeStreaming(stmt).toArrowTable()
-echo "Arrow rows: ", arrowTable.nRows
-
-con.register(newMaterialized(arrowTable, con), name = "arrow_input")
-echo con.execute(
-  "SELECT id, upper(label) AS label FROM arrow_input ORDER BY id")
-```
+`toArrowTable` consumes the whole result into one Arrow table that owns all
+of its record batches. Use it for Arrow APIs that need a complete table or
+random access. NimDrake can also turn an Arrow table (or a single
+`RecordBatch`) back into a materialized result with `newMaterialized`, then
+register it as a view and query it with SQL.
 """
 
 when defined(features.nimdrake.arrow):
-  nbCode:
-    block:
-      let con = newDatabase().connect()
-      let stmt = con.newStatement("""
-        SELECT seq::BIGINT AS id, ('item_' || seq::VARCHAR) AS label
-        FROM generate_series(1, 3) AS t(seq)
-      """)
+  nbCodeInBlock:
+    let con = newDatabase().connect()
+    let stmt = con.newStatement(
+      "SELECT seq::BIGINT AS id, ('item_' || seq::VARCHAR) AS label " &
+      "FROM generate_series(1, 3) AS t(seq)")
 
-      let arrowTable = con.executeStreaming(stmt).toArrowTable()
-      echo "Arrow rows: ", arrowTable.nRows
+    let arrowTable = con.executeStreaming(stmt).toArrowTable()
+    echo "Arrow rows: ", arrowTable.nRows
 
-      con.register(newMaterialized(arrowTable, con), name = "arrow_input")
-      echo con.execute("""
-        SELECT id, upper(label) AS label
-        FROM arrow_input
-        ORDER BY id
-      """)
+    con.register(newMaterialized(arrowTable, con), name = "arrow_input")
+    echo con.execute(
+      "SELECT id, upper(label) AS label FROM arrow_input ORDER BY id")
+else:
+  nbText: """
+  ```nim
+  let con = newDatabase().connect()
+  let stmt = con.newStatement(
+    "SELECT seq::BIGINT AS id, ('item_' || seq::VARCHAR) AS label " &
+    "FROM generate_series(1, 3) AS t(seq)")
 
-  nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
+  let arrowTable = con.executeStreaming(stmt).toArrowTable()
+  echo "Arrow rows: ", arrowTable.nRows
+
+  con.register(newMaterialized(arrowTable, con), name = "arrow_input")
+  echo con.execute(
+    "SELECT id, upper(label) AS label FROM arrow_input ORDER BY id")
+  ```
+  """
 
 nbText: """
 ## Choose the Arrow representation
 
-Use a `RecordBatch` iterator for bounded memory and incremental processing.
-Use an `ArrowTable` for APIs that require a complete table or random access.
-Use NimDrake's typed vectors instead when no Arrow consumer is involved.
+| Requirement | Use |
+| --- | --- |
+| Process batches incrementally with bounded memory | `toArrowStream` (`RecordBatch` iterator) |
+| Pass one complete table to another Arrow API | `toArrowTable` (`ArrowTable`) |
+| Access rows or columns in Nim without an Arrow consumer | NimDrake's typed vectors |
 
-Arrow conversion does not make a small query faster by itself. Choose it when
-the next library already speaks Arrow, or when its batch model fits the work.
+`RecordBatch` values are valid while you process the stream. An `ArrowTable`
+keeps its batches alive until it is dropped.
 """
 
 nbSave

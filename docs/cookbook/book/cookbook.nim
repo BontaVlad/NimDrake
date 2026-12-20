@@ -1,39 +1,110 @@
 import nimib, nimibook
 import ./cookbook_theme
+import nimdrake
+import std/[options, strutils]
 
 nbInit(theme = useCookbook)
 
 nbText: """
 # NimDrake Cookbook
 
-Recipes for common tasks when working with DuckDB in Nim using
+Short, working recipes for using [DuckDB](https://duckdb.org) from Nim with
 [NimDrake](https://github.com/BontaVlad/NimDrake).
 
-For the complete API reference for every exported symbol, see the
-[API documentation](https://bontavlad.github.io/NimDrake/theindex.html).
+Every recipe in this book runs when the book is built. The output under each
+snippet is the real output of that code. If a recipe breaks, the build fails.
 
-Every core recipe in this book is executed while the book is built: the code
-snippet is compiled and run, and its response is included below the snippet.
-If a core recipe stops working, the book build fails.
-
-The recipes use three result paths:
-
-* Use `execute` for small results and one-off SQL.
-* Use `executeStreaming` when the result can be large or when you want to
-  process one DuckDB chunk at a time.
-* Use typed vectors when the result schema is known and you want typed,
-  zero-copy reads. Materialize a `Table` only when you need random access
-  across chunks.
-
-The Arrow chapter is optional. Its executable snippets run when the cookbook
-is built with `-d:features.nimdrake.arrow` and the Arrow GLib libraries.
+For the full list of procs and types, see the
+[API reference](https://bontavlad.github.io/NimDrake/theindex.html).
 """
 
 nbText: """
-## Getting started
+## A five-minute tour
 
-Import `nimdrake` and open an in-memory database. A `Database` owns the
-DuckDB instance. Create one `Connection` for each independent query flow.
+This program shows the high-level API in one place. You describe your data
+with a normal Nim object, and NimDrake creates the table, loads the rows, and
+reads them back into the same object type.
+"""
+
+nbCode:
+  type Trip = object
+    id: int64
+    city: string
+    km: float64
+    note: Option[string]   # Option = nullable column
+
+nbCodeInBlock:
+  let con = newDatabase().connect()          # in-memory database
+
+  con.createTable("trip", Trip)              # CREATE TABLE from the object
+  con.appendRows("trip", @[                  # fast bulk insert
+    Trip(id: 1, city: "Oslo", km: 12.5, note: some("windy")),
+    Trip(id: 2, city: "Lima", km: 7.0, note: none(string)),
+    Trip(id: 3, city: "Oslo", km: 3.2, note: none(string)),
+  ])
+
+  # Bind parameters with a tuple, read rows back as objects.
+  for trip in con.execute("SELECT * FROM trip WHERE km > ? ORDER BY id", (5.0,)).rows(Trip):
+    echo trip.city, " ", trip.km, " km, note: ", trip.note.get("-")
+
+  # One value? Ask for it directly, typed.
+  let total = con.execute("SELECT sum(km) FROM trip").scalar(DuckType.Double)
+  echo "total km: ", total
+
+nbText: """
+Next: change several rows as one unit, and call a Nim proc from SQL. Any
+result can be printed with `echo` for a quick look.
+"""
+
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  con.execute("CREATE TABLE account (id INTEGER, balance INTEGER)")
+  con.execute("INSERT INTO account VALUES (1, 100), (2, 0)")
+
+  # All or nothing: commits at the end, rolls back if anything raises.
+  con.transaction:
+    con.execute("UPDATE account SET balance = balance - 30 WHERE id = 1")
+    con.execute("UPDATE account SET balance = balance + 30 WHERE id = 2")
+
+  # Any Nim proc can become a SQL function.
+  proc label(balance: int32): string =
+    if balance >= 50: "ok" else: "low"
+  con.registerScalar(label)
+
+  echo con.execute("SELECT id, balance, label(balance) AS status FROM account ORDER BY id")
+
+nbText: """
+## Which API should I use?
+
+NimDrake has a high-level layer for everyday work and a low-level layer for
+hot loops. Start at the top of this table and move down only when you need to.
+
+| I want to… | Use |
+| --- | --- |
+| Run SQL and look at the result | `con.execute(sql)` and `echo` |
+| Pass values into SQL safely | `con.execute(sql, (a, b))` |
+| Get one value | `result.scalar(DuckType.BigInt)` |
+| Read rows as Nim objects | `result.rows(T)` or `result.toSeq(T)` |
+| Create a table from an object | `con.createTable("name", T)` |
+| Insert many rows | `con.appendRows("name", rows)` |
+| Group changes | `con.transaction:` |
+| Call Nim from SQL | `registerScalar`, `registerAggregate`, `registerTableFunction` |
+| Query Nim data with SQL | `con.register(source, name = "view")` |
+| Build SQL from Nim syntax | the `query` DSL |
+| Process a huge result in pieces | `executeStreaming` |
+| Read columns with no copies | `chunk["col"].bindAs DuckType.X` |
+
+## How to read this book
+
+* **Basics** covers opening a database, running SQL, reading results, and
+  transactions. Read it in order if you are new.
+* **Data Types** shows how DuckDB values map to Nim: objects, dates,
+  decimals, lists, structs, maps, and Arrow.
+* **Advanced Recipes** covers fast loading, prepared statements, the query
+  DSL, your own SQL functions, threads, and long-running queries.
+
+Most recipes open their own in-memory database, so each one runs on its own.
+When a recipe only shows a fragment, `con` is a connection made like this:
 
 ```nim
 import nimdrake
@@ -41,22 +112,7 @@ import nimdrake
 let con = newDatabase().connect()
 ```
 
-Most recipes create their own connection so that they can run independently.
-When a recipe uses `con`, it means a live connection created with this pattern.
-
-## Contents
-
-* [Basics](basics/index.html)
-  * [Database and Connections](basics/database_and_connections.html)
-  * [Query Execution](basics/query_execution.html)
-  * [Working with Results](basics/working_with_results.html)
-* [Advanced Recipes](advanced/index.html)
-  * [Prepared Statements](advanced/prepared_statements.html)
-  * [Bulk Insert with Appender](advanced/bulk_insert.html)
-  * [User-Defined Functions](advanced/user_defined_functions.html)
-* [Data Types](datatypes/index.html)
-  * [Complex Types](datatypes/complex_types.html)
-  * [Struct Mapping](datatypes/struct_mapping.html)
-  * [Arrow Results](datatypes/arrow_results.html)
+The Arrow and Arraymancer chapters need optional features. Their examples run
+only when the book is built with those features enabled.
 """
 nbSave

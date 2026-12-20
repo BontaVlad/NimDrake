@@ -1,244 +1,273 @@
 import nimib, nimibook
 import ../cookbook_theme
 import nimdrake
-import std/strutils
+import std/[options, strutils]
 
 nbInit(theme = useCookbook)
 
-proc stripBlockCode(code: string): string =
-  let lines = code.splitLines()
-  if lines.len == 0 or lines[0].strip != "block:":
-    return code
-  var outLines: seq[string]
-  for i in 1 ..< lines.len:
-    var l = lines[i]
-    if l.startsWith("  "):
-      l = l[2 .. ^1]
-    outLines.add l
-  outLines.join("\n")
-
 nbText: """
-## User-Defined Functions
+# User-Defined Functions
 
-Register Nim procs as DuckDB scalar, aggregate, and table functions.
-
-```nim
-import nimdrake
-```
+NimDrake can register your Nim procs as DuckDB scalar, aggregate, and table
+functions, so SQL queries can call back into Nim. Use this when the logic is
+easier to write in Nim than in SQL, or when it needs to reach into your
+application.
 """
 
 nbText: """
-## Scalar functions
+## Write a scalar function
 
-Write a normal Nim proc and register it:
+Register a plain Nim proc with `registerScalar`. Its parameter and return
+types become the SQL function signature. SQL integer literals are `INTEGER`,
+so cast them to `BIGINT` when your proc takes `int64`.
 """
 
-nbCode:
-  block:
-    proc multiply(a, b: int64): int64 = a * b
+nbCodeInBlock:
+  proc multiply(a, b: int64): int64 = a * b
 
-    let con = newDatabase().connect()
-    con.registerScalar(multiply)
+  let con = newDatabase().connect()
+  con.registerScalar(multiply)
 
-    let r = con.execute("SELECT multiply(3::BIGINT, 7::BIGINT)")
-    echo r
+  echo con.execute("SELECT multiply(3::BIGINT, 7::BIGINT) AS result")
 
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-## Scalar function with string processing
+## Work with strings and mixed types
+
+Parameters and the return type can mix freely as long as each type maps to a
+DuckDB type. If the proc raises, the query fails with `OperationError`.
 """
 
-nbCode:
-  block:
-    proc shout(s: string): string = s.toUpperAscii() & "!"
+nbCodeInBlock:
+  proc shout(s: string): string = s.toUpperAscii & "!"
+  proc repeatStr(s: string, n: int64): string = s.repeat(n.int)
 
-    let con = newDatabase().connect()
-    con.registerScalar(shout)
+  let con = newDatabase().connect()
+  con.registerScalar(shout)
+  con.registerScalar(repeatStr)
 
-    let r = con.execute("SELECT shout('hello world'::VARCHAR)")
-    echo r
+  echo con.execute("""
+    SELECT
+      shout('hello'::VARCHAR) AS loud,
+      repeatStr('ab'::VARCHAR, 3::BIGINT) AS repeated
+  """)
 
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-## NULL propagation
+## Use a scalar function in a query
 
-NULL inputs automatically produce NULL output — no extra code needed:
+Call your function in the select list or in a `WHERE` clause, just like a
+built-in SQL function.
 """
 
-nbCode:
-  block:
-    proc add(a, b: int64): int64 = a + b
+nbCodeInBlock:
+  proc isHigh(value: float64): bool = value >= 10.0
 
-    let con = newDatabase().connect()
-    con.registerScalar(add)
+  let con = newDatabase().connect()
+  con.execute("CREATE TABLE reading (id INTEGER, value DOUBLE)")
+  con.execute("INSERT INTO reading VALUES (1, 4.0), (2, 12.0), (3, 9.5), (4, 25.0)")
+  con.registerScalar(isHigh)
 
-    let r = con.execute("SELECT add(NULL::BIGINT, 42::BIGINT)")
-    for chunk in r:
-      let v = chunk.vector(0).bindAs DuckType.BigInt
-      echo "Is NULL? ", not v.valid(0)
+  echo con.execute("""
+    SELECT id, value
+    FROM reading
+    WHERE isHigh(value)
+    ORDER BY id
+  """)
 
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-## Table functions
+## Handle NULL inputs
 
-Register a `{.closure.}` iterator as a table function:
+NULL propagates automatically: if any argument is NULL, NimDrake skips your
+proc and writes NULL to the result.
 """
 
-nbCode:
-  block:
-    iterator fibonacci(n: int): tuple[i: int, fib: int] {.closure.} =
-      var a = 0
-      var b = 1
-      for idx in 0 ..< n:
-        yield (idx, a)
-        let next = a + b
-        a = b
-        b = next
+nbCodeInBlock:
+  proc add(a, b: int64): int64 = a + b
 
-    let con = newDatabase().connect()
-    con.registerTableFunction(fibonacci)
+  let con = newDatabase().connect()
+  con.registerScalar(add)
 
-    let r = con.execute("SELECT * FROM fibonacci(8)")
-    echo r
+  let r = con.execute("""
+    SELECT add(NULL::BIGINT, 42::BIGINT) AS with_null, add(1::BIGINT, 2::BIGINT) AS ok
+  """)
+  for chunk in r:
+    let withNull = chunk.vector(0).bindAs DuckType.BigInt
+    let ok = chunk.vector(1).bindAs DuckType.BigInt
+    echo "first result is NULL: ", not withNull.valid(0)
+    echo "second result: ", ok[0]
 
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-## Table function with multiple parameters
+## Handle NULL yourself with Option
+
+Use an `Option[T]` parameter to receive NULL instead of having the proc skipped,
+and an `Option[T]` return type to produce NULL for some inputs. Plain parameters
+still propagate NULL: if one of them is NULL, the proc is not called.
 """
 
-nbCode:
-  block:
-    iterator rangeStep(start, stop, step: int): int {.closure.} =
-      var i = start
-      while i < stop:
-        yield i
-        i += step
+nbCodeInBlock:
+  proc label(s: Option[string]): string =
+    if s.isSome: s.get else: "missing"
 
-    let con = newDatabase().connect()
-    con.registerTableFunction(rangeStep)
+  proc safeDiv(a, b: int64): Option[float64] =
+    if b == 0: none(float64) else: some(a.float64 / b.float64)
 
-    let r = con.execute("SELECT * FROM rangeStep(0, 20, 5)")
-    echo r
+  let con = newDatabase().connect()
+  con.registerScalar(label)
+  con.registerScalar(safeDiv)
 
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
+  echo con.execute("""
+    SELECT
+      label(NULL::VARCHAR) AS missing_label,
+      safeDiv(10::BIGINT, 2::BIGINT) AS quotient,
+      safeDiv(10::BIGINT, 0::BIGINT) AS div_by_zero
+  """)
+
 nbText: """
-## Aggregate functions
+## Write an aggregate function
 
-Register init/update/combine/finalize procs:
-"""
-
-nbCode:
-  block:
-    type SumState = object
-      total: int64
-
-    proc sumInit(s: var SumState) = s.total = 0
-    proc sumUpdate(s: var SumState, val: int64) = s.total += val
-    proc sumCombine(dest: var SumState, src: SumState) = dest.total += src.total
-    proc sumFinalize(s: SumState): int64 = s.total
-
-    let con = newDatabase().connect()
-    con.registerAggregate("my_sum", sumInit, sumUpdate, sumCombine, sumFinalize)
-
-    let r = con.execute("SELECT my_sum(i) FROM generate_series(1, 100) AS t(i)")
-    echo r
-
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
-nbText: """
-## Aggregate with GROUP BY
+An aggregate is four small procs over a state object: `init` sets the initial
+state, `update` folds in one value, `combine` merges two states, and
+`finalize` produces the result. Register them under one name with
+`registerAggregate`.
 """
 
 nbCode:
-  block:
-    type SumState = object
-      total: int64
+  type SumState = object
+    total: int64
 
-    proc sumInit(s: var SumState) = s.total = 0
-    proc sumUpdate(s: var SumState, val: int64) = s.total += val
-    proc sumCombine(dest: var SumState, src: SumState) = dest.total += src.total
-    proc sumFinalize(s: SumState): int64 = s.total
+  proc sumInit(s: var SumState) = s.total = 0
+  proc sumUpdate(s: var SumState, val: int64) = s.total += val
+  proc sumCombine(dest: var SumState, src: SumState) = dest.total += src.total
+  proc sumFinalize(s: SumState): int64 = s.total
 
-    let con = newDatabase().connect()
-    con.registerAggregate("my_sum", sumInit, sumUpdate, sumCombine, sumFinalize)
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  con.registerAggregate("my_sum", sumInit, sumUpdate, sumCombine, sumFinalize)
 
-    let r = con.execute("""
-      SELECT (i % 3)::INTEGER AS group_id, my_sum(i)::BIGINT AS total
-      FROM generate_series(0, 8) AS t(i)
-      GROUP BY group_id
-      ORDER BY group_id
-    """)
-    echo r
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
+  echo con.execute("SELECT my_sum(i) AS total FROM range(1, 101) t(i)")
+
 nbText: """
-## Mixed parameter types
+## Use an aggregate with GROUP BY
 
-Parameters and return values can mix — the macro maps Nim types to DuckDB
-types from the proc signature:
+The same aggregate works with `GROUP BY`. DuckDB calls `combine` when it
+merges partial states from different threads or groups. NULL inputs are
+skipped before `update` runs, as in standard SQL.
 """
 
-nbCode:
-  block:
-    proc repeatStr(s: string, n: int64): string =
-      s.repeat(n.int)
+nbCodeInBlock:
+  let con = newDatabase().connect()
+  con.registerAggregate("my_sum", sumInit, sumUpdate, sumCombine, sumFinalize)
 
-    let con = newDatabase().connect()
-    con.registerScalar(repeatStr)
+  echo con.execute("""
+    SELECT (i % 3)::INTEGER AS group_id, my_sum(i) AS total
+    FROM range(0, 9) t(i)
+    GROUP BY group_id
+    ORDER BY group_id
+  """)
 
-    let r = con.execute("SELECT repeatStr('ab'::VARCHAR, 3::BIGINT)")
-    echo r
-
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-## Aggregate with a multi-field state
+## Track several values in the aggregate state
 
-State can hold anything — here an average needs both a running total and a
-count:
+The state can be any Nim object. An average needs a total and a count;
+`finalize` can return a different type from the inputs.
 """
 
-nbCode:
-  block:
-    type AvgState = object
-      total: int64
-      count: int64
+nbCodeInBlock:
+  type AvgState = object
+    total: float64
+    count: int64
 
-    proc avgInit(s: var AvgState) =
-      s.total = 0
-      s.count = 0
+  proc avgInit(s: var AvgState) =
+    s.total = 0
+    s.count = 0
 
-    proc avgUpdate(s: var AvgState, val: int64) =
-      s.total += val
-      s.count += 1
+  proc avgUpdate(s: var AvgState, val: int64) =
+    s.total += val.float64
+    inc s.count
 
-    proc avgCombine(dest: var AvgState, src: AvgState) =
-      dest.total += src.total
-      dest.count += src.count
+  proc avgCombine(dest: var AvgState, src: AvgState) =
+    dest.total += src.total
+    dest.count += src.count
 
-    proc avgFinalize(s: AvgState): float64 =
-      if s.count == 0: 0.0 else: s.total.float64 / s.count.float64
+  proc avgFinalize(s: AvgState): float64 =
+    if s.count == 0: 0.0 else: s.total / s.count.float64
 
-    let con = newDatabase().connect()
-    con.registerAggregate("my_avg", avgInit, avgUpdate, avgCombine, avgFinalize)
+  let con = newDatabase().connect()
+  con.registerAggregate("my_avg", avgInit, avgUpdate, avgCombine, avgFinalize)
 
-    let r = con.execute("SELECT my_avg(i) FROM generate_series(1, 10) AS t(i)")
-    echo r
+  echo con.execute("SELECT my_avg(i) AS average FROM range(1, 11) t(i)")
 
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
 nbText: """
-## Table function with string parameters
+## Turn an iterator into a table function
 
-String parameters work too — useful for generators over text sources:
+A `{.closure.}` iterator becomes a table function. Its parameters are the SQL
+arguments. A named tuple return type gives one column per field; a plain type
+gives a single column.
 """
 
-nbCode:
-  block:
-    iterator suffix(count: int, tag: string): string {.closure.} =
-      for i in 0 ..< count:
-        yield tag & "_" & $i
+nbCodeInBlock:
+  iterator fibonacci(n: int): tuple[idx: int, fib: int] {.closure.} =
+    var a = 0
+    var b = 1
+    for idx in 0 ..< n:
+      yield (idx: idx, fib: a)
+      let next = a + b
+      a = b
+      b = next
 
-    let con = newDatabase().connect()
-    con.registerTableFunction(suffix)
+  let con = newDatabase().connect()
+  con.registerTableFunction(fibonacci)
 
-    let r = con.execute("SELECT * FROM suffix(3, 'evt')")
-    echo r
-nb.blk.NbCode.code = stripBlockCode(nb.blk.NbCode.code)
+  echo con.execute("SELECT * FROM fibonacci(8) ORDER BY idx")
+
+nbText: """
+## Return a single column with parameters
+
+An iterator that yields a plain type produces one column named after the
+function. Each iterator parameter becomes a SQL argument.
+"""
+
+nbCodeInBlock:
+  iterator rangeStep(start, stop, step: int): int {.closure.} =
+    var i = start
+    while i < stop:
+      yield i
+      i += step
+
+  let con = newDatabase().connect()
+  con.registerTableFunction(rangeStep)
+
+  echo con.execute("SELECT * FROM rangeStep(0, 12, 4)")
+
+nbText: """
+## Pass strings to a table function
+
+String parameters work too. To produce NULL cells, yield `Option[T]`; to
+receive SQL NULL as an argument, take an `Option[T]` parameter.
+"""
+
+nbCodeInBlock:
+  iterator suffix(count: int, tag: string): string {.closure.} =
+    for i in 0 ..< count:
+      yield tag & "_" & $i
+
+  let con = newDatabase().connect()
+  con.registerTableFunction(suffix)
+
+  echo con.execute("""
+    SELECT value
+    FROM suffix(3, 'evt') AS t(value)
+    ORDER BY value
+  """)
+
+nbText: """
+## Keep callbacks thread-safe
+
+DuckDB may call scalar, aggregate, and table functions on its worker threads,
+and several calls can run at once. Do not mutate shared Nim state without a
+lock, and do not rely on thread-local application state. On Nim 2.4, NimDrake
+registers DuckDB worker threads with Nim's allocator before entering a
+callback, so allocating inside a callback is safe. Registration lives on the
+connection, so register the functions on every connection that will call them.
+"""
+
 nbSave
