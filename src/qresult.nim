@@ -221,6 +221,11 @@ proc takeHandle*(q: sink QResult[Streaming]): DuckdbResultHandle =
   result.raw = q.handle.raw
   q.handle.raw.internal_data = nil
 
+proc takeHandle*(q: var QResult[Streaming]): DuckdbResultHandle =
+  ## Consumes a named streaming result by moving it; after the call `q` is
+  ## moved-from. Equivalent to `takeHandle(move q)`.
+  takeHandle(move q)
+
 # ---------------------------------------------------------------------------
 # Construction
 # ---------------------------------------------------------------------------
@@ -2028,6 +2033,11 @@ proc materialize*(q: sink QResult[Streaming]): QResult[Materialized] =
   result.rowsChanged = duckdb_rows_changed(h.raw.addr).int
   drainInto(result, h.raw)
   duckdb_destroy_result(h.raw.addr)
+
+proc materialize*(q: var QResult[Streaming]): QResult[Materialized] =
+  ## Consumes a named streaming result by moving it; after the call `q` is
+  ## moved-from. Equivalent to `materialize(move q)`.
+  materialize(move q)
 
 # ---------------------------------------------------------------------------
 # newFiller — QResult[Materialized] → FillFn (zero-copy)

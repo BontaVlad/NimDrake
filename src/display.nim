@@ -10,11 +10,12 @@ import terminaltables
 import nint128
 import uuid4
 
-import /[ffi, qresult, types, codec]
+import /[ffi, qresult, types, codec, complex]
 
 const
   previewMaxRows = 20
   clipWidth = 20
+  nestedClipWidth = 60
 
 proc clipStr(str: string, at: int): string =
   if len(str) > at:
@@ -23,9 +24,10 @@ proc clipStr(str: string, at: int): string =
     result = str
 
 proc renderCell*(cv: ColumnView, i: int): string =
-  ## Renders a single cell for display. Reads directly from `ColumnView`'s raw
-  ## `data`/`validity`/`scale`/`width`/`enumWidth` fields without calling
-  ## `bindAs`, avoiding per-cell field copies and ARC traffic on `chunk`.
+  ## Renders a single cell for display. Numeric, string, decimal, and UUID
+  ## cells read `ColumnView`'s raw buffers directly; every other kind
+  ## (temporal, enum, blob, nested) is formatted via `toNimValue`, with nested
+  ## values clipped to 60 characters.
   if not cv.valid(i):
     return "NULL"
   case cv.kind
@@ -63,7 +65,10 @@ proc renderCell*(cv: ColumnView, i: int): string =
   of DuckType.UUID:
     result = $fromDuckUuid(cast[ptr UncheckedArray[duckdb_hugeint]](cv.data)[i])
   else:
-    result = "<" & $cv.kind & ">"
+    # Temporal, enum, blob, and nested (LIST/STRUCT/MAP/ARRAY/UNION) cells go
+    # through the owned `NimValue` materializer; long nested values are
+    # clipped so one cell cannot blow up the preview width.
+    result = clipStr($cv.toNimValue(i), nestedClipWidth)
 
 proc `$`*(q: QResult[Materialized]): string =
   ## Pretty-prints the first `previewMaxRows` rows as an aligned Unicode table;

@@ -1,3 +1,4 @@
+import std/options
 import unittest2
 import ../src/[database, query, scalar_functions, types, qresult, exceptions]
 
@@ -182,3 +183,148 @@ test "T14: UDF called twice on same connection":
     check chunk.bindAs(0, DuckType.BigInt)[0] == 10'i64
   for chunk in conn.execute("SELECT doubler(7::BIGINT)"):
     check chunk.bindAs(0, DuckType.BigInt)[0] == 14'i64
+
+# ── Option params / returns ──────────────────────────────────────────────────
+proc coalesceLabel(s: Option[string]): string =
+  if s.isSome: s.get else: "missing"
+
+test "T15: Option param receives NULL and non-NULL (literal constants)":
+  let duck = newDatabase().connect()
+  duck.registerScalar(coalesceLabel)
+  let r = duck.execute(
+    "SELECT coalesceLabel(NULL::VARCHAR), coalesceLabel('hello'::VARCHAR)")
+  for chunk in r:
+    let nullArg = chunk.vector(0).bindAs DuckType.Varchar
+    let someArg = chunk.vector(1).bindAs DuckType.Varchar
+    check nullArg.valid(0)
+    check nullArg[0] == "missing"
+    check someArg[0] == "hello"
+
+test "T15b: Option param over a column with NULL rows":
+  let duck = newDatabase().connect()
+  duck.registerScalar(coalesceLabel)
+  var got: seq[string]
+  for chunk in duck.execute("""
+      SELECT coalesceLabel(v)
+      FROM (VALUES (1, 'a'), (2, NULL::VARCHAR), (3, 'b')) t(id, v)
+      ORDER BY id
+  """):
+    let v = chunk.vector(0).bindAs DuckType.Varchar
+    for i in 0 ..< v.len:
+      got.add v[i]
+  check got == @["a", "missing", "b"]
+
+proc safeDiv(a, b: int64): Option[float64] =
+  if b == 0: none(float64) else: some(a.float64 / b.float64)
+
+test "T16: Option return produces NULL on none; plain NULL propagates":
+  let duck = newDatabase().connect()
+  duck.registerScalar(safeDiv)
+  let r = duck.execute("""
+    SELECT
+      safeDiv(10::BIGINT, 2::BIGINT),
+      safeDiv(10::BIGINT, 0::BIGINT),
+      safeDiv(NULL::BIGINT, 2::BIGINT)
+  """)
+  for chunk in r:
+    let ok = chunk.vector(0).bindAs DuckType.Double
+    let divZero = chunk.vector(1).bindAs DuckType.Double
+    let nullInput = chunk.vector(2).bindAs DuckType.Double
+    check ok.valid(0)
+    check ok[0] == 5.0
+    check not divZero.valid(0)
+    check not nullInput.valid(0)
+
+var mixedCalls = 0
+
+proc mixedAdd(opt: Option[int64], plain: int64): int64 =
+  inc mixedCalls
+  let base = if opt.isSome: opt.get else: 10'i64
+  base + plain
+
+test "T17: mixed Option + plain param; NULL plain skips body":
+  let duck = newDatabase().connect()
+  duck.registerScalar(mixedAdd)
+  mixedCalls = 0
+  for chunk in duck.execute("SELECT mixedAdd(1::BIGINT, NULL::BIGINT)"):
+    let v = chunk.vector(0).bindAs DuckType.BigInt
+    check not v.valid(0)
+  check mixedCalls == 0
+
+  for chunk in duck.execute(
+      "SELECT mixedAdd(NULL::BIGINT, 5::BIGINT), " &
+      "mixedAdd(2::BIGINT, 5::BIGINT)"):
+    let noneOpt = chunk.vector(0).bindAs DuckType.BigInt
+    let someOpt = chunk.vector(1).bindAs DuckType.BigInt
+    check noneOpt.valid(0)
+    check noneOpt[0] == 15'i64
+    check someOpt[0] == 7'i64
+  check mixedCalls == 2
+
+test "T18: Option param over multi-chunk column input":
+  let duck = newDatabase().connect()
+  duck.registerScalar(coalesceLabel)
+  duck.execute("""
+    CREATE TABLE labels AS
+    SELECT CASE WHEN i % 2 = 0 THEN NULL ELSE 'v' END AS v
+    FROM range(5000) t(i)
+  """)
+  var missing = 0
+  var present = 0
+  for chunk in duck.execute("SELECT coalesceLabel(v) FROM labels"):
+    let v = chunk.vector(0).bindAs DuckType.Varchar
+    for i in 0 ..< v.len:
+      if v[i] == "missing": inc missing else: inc present
+  check missing == 2500
+  check present == 2500
+
+test "T19: Option param with constant literal over multi-row input":
+  let duck = newDatabase().connect()
+  duck.registerScalar(coalesceLabel)
+  var gotNulls = 0
+  var gotVals = 0
+  for chunk in duck.execute(
+      "SELECT coalesceLabel(NULL::VARCHAR), coalesceLabel('const'::VARCHAR) " &
+      "FROM range(100) t(i)"):
+    let a = chunk.vector(0).bindAs DuckType.Varchar
+    let b = chunk.vector(1).bindAs DuckType.Varchar
+    for i in 0 ..< a.len:
+      if a[i] == "missing": inc gotNulls
+      if b[i] == "const": inc gotVals
+  check gotNulls == 100
+  check gotVals == 100
+
+var plainCalls = 0
+
+proc plainAdd(a, b: int64): int64 =
+  inc plainCalls
+  a + b
+
+test "T20: plain no-Option UDF still propagates NULL without calling body":
+  let duck = newDatabase().connect()
+  duck.registerScalar(plainAdd)
+  plainCalls = 0
+  for chunk in duck.execute(
+      "SELECT plainAdd(NULL::BIGINT, 2::BIGINT), " &
+      "plainAdd(3::BIGINT, 4::BIGINT)"):
+    let withNull = chunk.vector(0).bindAs DuckType.BigInt
+    let ok = chunk.vector(1).bindAs DuckType.BigInt
+    check not withNull.valid(0)
+    check ok[0] == 7'i64
+  check plainCalls == 1
+
+type NotADuck = object
+
+proc nestedOptionParam(x: Option[Option[int64]]): int64 = 0
+proc badOptionParam(x: Option[NotADuck]): int64 = 0
+proc nestedOptionRet(x: int64): Option[Option[int64]] =
+  none(Option[int64])
+proc badOptionRet(x: int64): Option[NotADuck] =
+  none(NotADuck)
+
+test "T21: unsupported Option signatures rejected":
+  let duck = newDatabase().connect()
+  check not compiles(duck.registerScalar(nestedOptionParam))
+  check not compiles(duck.registerScalar(badOptionParam))
+  check not compiles(duck.registerScalar(nestedOptionRet))
+  check not compiles(duck.registerScalar(badOptionRet))

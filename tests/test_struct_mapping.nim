@@ -1,5 +1,6 @@
 import unittest2
-import std/[options, tables]
+import std/options
+import std/tables as tbl
 import ../src/nimdrake
 
 type
@@ -32,6 +33,10 @@ type
   AddressRow = object
     id: int64
     address: Address
+
+  DecimalRow = object
+    id: int64
+    price: DecimalType
 
 suite "Test struct_mapping — seq[Object] via ToSeq":
 
@@ -216,3 +221,249 @@ suite "Test struct_mapping — seq[Object] via ToSeq":
     )
     queryResult.toSeqInto(rows)
     check rows == @[User(homeAddress: "new", age: 8)]
+
+  test "ToSeq and rows decode DecimalType fields":
+    let con = newDatabase().connect()
+    type DecimalPair = object
+      p10: DecimalType
+      p38: DecimalType
+    let sql = """
+      SELECT 12.34::DECIMAL(10, 2) AS p10,
+        123456789012345678.0123456789::DECIMAL(38, 10) AS p38
+    """
+    let rows = con.execute(sql).toSeq(DecimalPair)
+    check rows.len == 1
+    check $rows[0].p10 == "12.34"
+    check rows[0].p10 == newDecimal("12.34")
+    check $rows[0].p38 == "123456789012345678.0123456789"
+    check rows[0].p38 == newDecimal("123456789012345678.0123456789")
+
+    var iterated: seq[DecimalPair] = @[]
+    for row in con.execute(sql).rows(DecimalPair):
+      iterated.add(row)
+    check iterated == rows
+
+  test "Streaming result decodes DecimalType fields":
+    let con = newDatabase().connect()
+    let stmt = con.newStatement("""
+      SELECT 1::BIGINT AS id, 1.25::DECIMAL(10, 2) AS price
+      UNION ALL
+      SELECT 2::BIGINT, 99.99::DECIMAL(10, 2)
+      ORDER BY id
+    """)
+    let rows = con.executeStreaming(stmt).toSeq(DecimalRow)
+    check rows.len == 2
+    check $rows[0].price == "1.25"
+    check $rows[1].price == "99.99"
+
+    let stmt2 = con.newStatement("""
+      SELECT 1::BIGINT AS id, 5.50::DECIMAL(10, 2) AS price
+    """)
+    var streamed: seq[DecimalRow] = @[]
+    for row in con.executeStreaming(stmt2).rows(DecimalRow):
+      streamed.add(row)
+    check streamed.len == 1
+    check $streamed[0].price == "5.50"
+
+  test "Option[DecimalType] reads NULL as none":
+    let con = newDatabase().connect()
+    type DecimalOptRow = object
+      price: Option[DecimalType]
+    let rows = con.execute("""
+      SELECT 1 AS k, NULL::DECIMAL(10, 2) AS price
+      UNION ALL
+      SELECT 2, 3.50::DECIMAL(10, 2)
+      ORDER BY k
+    """).toSeq(DecimalOptRow)
+    check rows.len == 2
+    check rows[0].price.isNone
+    check rows[1].price == some(newDecimal("3.50"))
+
+  test "Nested STRUCT decodes DecimalType fields":
+    let con = newDatabase().connect()
+    type Money = object
+      amount: DecimalType
+      currency: string
+    type Order = object
+      id: int64
+      total: Money
+    let order = con.execute("""
+      SELECT 7::BIGINT AS id,
+        {'amount': 123.45::DECIMAL(10, 2), 'currency': 'USD'} AS total
+    """).toSeq(Order)[0]
+    check order.id == 7
+    check order.total.currency == "USD"
+    check $order.total.amount == "123.45"
+    check order.total.amount == newDecimal("123.45")
+
+  test "LIST of DECIMAL decodes into seq[DecimalType]":
+    let con = newDatabase().connect()
+    type Prices = object
+      xs: seq[DecimalType]
+    let rows = con.execute("""
+      SELECT [1.25, 2.50]::DECIMAL(10, 2)[] AS xs
+    """).toSeq(Prices)
+    check rows.len == 1
+    check rows[0].xs.len == 2
+    check $rows[0].xs[0] == "1.25"
+    check $rows[0].xs[1] == "2.50"
+    check rows[0].xs[0] == newDecimal("1.25")
+    check rows[0].xs[1] == newDecimal("2.50")
+
+  test "DecimalType field rejects NULL and non-DECIMAL columns":
+    let con = newDatabase().connect()
+    var nullRaised = false
+    try:
+      discard con.execute(
+        "SELECT 1::BIGINT AS id, NULL::DECIMAL(10, 2) AS price"
+      ).toSeq(DecimalRow)
+    except ValueError:
+      nullRaised = true
+    check nullRaised
+
+    var kindRaised = false
+    try:
+      discard con.execute(
+        "SELECT 1::BIGINT AS id, 1.5::DOUBLE AS price"
+      ).toSeq(DecimalRow)
+    except ValueError:
+      kindRaised = true
+    check kindRaised
+
+  test "Table and OrderedTable fields decode MAP columns":
+    let con = newDatabase().connect()
+    type MapRow = object
+      id: int64
+      attrs: tbl.Table[string, int32]
+      ordered: tbl.OrderedTable[string, int32]
+    let row = con.execute("""
+      SELECT 1::BIGINT AS id,
+        MAP {'a': 1::INTEGER, 'b': 2::INTEGER} AS attrs,
+        MAP {'z': 10::INTEGER, 'a': 20::INTEGER, 'm': 30::INTEGER} AS ordered
+    """).toSeq(MapRow)[0]
+    check row.id == 1
+    check row.attrs.len == 2
+    check row.attrs["a"] == 1'i32
+    check row.attrs["b"] == 2'i32
+    var orderedKeys: seq[string] = @[]
+    for k, v in row.ordered:
+      orderedKeys.add(k)
+    check orderedKeys == @["z", "a", "m"]
+    check row.ordered["z"] == 10'i32
+    check row.ordered["m"] == 30'i32
+
+  test "Table field decodes empty, NULL, and nullable maps":
+    let con = newDatabase().connect()
+    type MapOptRow = object
+      attrs: tbl.Table[string, int32]
+      maybe: Option[tbl.Table[string, int32]]
+    let rows = con.execute("""
+      SELECT MAP([]::VARCHAR[], []::INTEGER[]) AS attrs,
+        MAP {'k': 5::INTEGER} AS maybe
+      UNION ALL
+      SELECT MAP {}::MAP(VARCHAR, INTEGER),
+        NULL::MAP(VARCHAR, INTEGER)
+    """).toSeq(MapOptRow)
+    check rows.len == 2
+    var sawSome = false
+    var sawNone = false
+    for row in rows:
+      check row.attrs.len == 0
+      if row.maybe.isSome:
+        sawSome = true
+        check row.maybe.get().len == 1
+        check row.maybe.get()["k"] == 5'i32
+      else:
+        sawNone = true
+    check sawSome
+    check sawNone
+
+  test "Table field decodes with DecimalType values":
+    let con = newDatabase().connect()
+    type DecimalMapRow = object
+      prices: tbl.Table[string, DecimalType]
+    let row = con.execute("""
+      SELECT MAP {'x': 12.34::DECIMAL(10, 2),
+        'y': 0.50::DECIMAL(10, 2)} AS prices
+    """).toSeq(DecimalMapRow)[0]
+    check row.prices.len == 2
+    check $row.prices["x"] == "12.34"
+    check $row.prices["y"] == "0.50"
+    check row.prices["x"] == newDecimal("12.34")
+
+  test "Table field inside nested STRUCT decodes":
+    let con = newDatabase().connect()
+    type NamedMaps = object
+      label: string
+      attrs: tbl.Table[string, int32]
+    type NestedMapRow = object
+      id: int64
+      nested: NamedMaps
+    let row = con.execute("""
+      SELECT 4::BIGINT AS id,
+        {'label': 'n', 'attrs': MAP {'k': 9::INTEGER}} AS nested
+    """).toSeq(NestedMapRow)[0]
+    check row.id == 4
+    check row.nested.label == "n"
+    check row.nested.attrs.len == 1
+    check row.nested.attrs["k"] == 9'i32
+
+  test "Table field validates MAP kind and key/value kinds":
+    let con = newDatabase().connect()
+    type MapRow = object
+      attrs: tbl.Table[string, int32]
+    var nonMapRaised = false
+    try:
+      discard con.execute("SELECT 'x'::VARCHAR AS attrs").toSeq(MapRow)
+    except ValueError:
+      nonMapRaised = true
+    check nonMapRaised
+
+    var valueKindRaised = false
+    try:
+      discard con.execute(
+        "SELECT MAP {'a': 1::BIGINT} AS attrs"
+      ).toSeq(MapRow)
+    except ValueError:
+      valueKindRaised = true
+    check valueKindRaised
+
+    var keyKindRaised = false
+    try:
+      discard con.execute(
+        "SELECT MAP {1::INTEGER: 1::INTEGER} AS attrs"
+      ).toSeq(MapRow)
+    except ValueError:
+      keyKindRaised = true
+    check keyKindRaised
+
+  test "Streaming and toSeqInto decode Table fields":
+    let con = newDatabase().connect()
+    type MapRow = object
+      id: int64
+      attrs: tbl.OrderedTable[string, int32]
+    let stmt = con.newStatement("""
+      SELECT 1::BIGINT AS id, MAP {'a': 1::INTEGER, 'b': 2::INTEGER} AS attrs
+      UNION ALL
+      SELECT 2::BIGINT, MAP {'c': 3::INTEGER}
+      ORDER BY id
+    """)
+    let rows = con.executeStreaming(stmt).toSeq(MapRow)
+    check rows.len == 2
+    check rows[0].attrs["a"] == 1'i32
+    check rows[1].attrs["c"] == 3'i32
+
+    let stmt2 = con.newStatement("""
+      SELECT 7::BIGINT AS id, MAP {'x': 9::INTEGER} AS attrs
+    """)
+    var streamed: seq[MapRow] = @[]
+    for row in con.executeStreaming(stmt2).rows(MapRow):
+      streamed.add(row)
+    check streamed.len == 1
+    check streamed[0].attrs["x"] == 9'i32
+
+    var into: seq[MapRow] = @[]
+    con.execute("SELECT 8::BIGINT AS id, MAP {'y': 4::INTEGER} AS attrs"
+      ).toSeqInto(into)
+    check into.len == 1
+    check into[0].attrs["y"] == 4'i32

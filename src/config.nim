@@ -15,9 +15,14 @@ arcResource(duckdbDestroyConfig):
     ConfigValues* = Table[string, string] ## Option name → value pairs.
 
 proc setConfig*(config: Config, name: string, option: string) =
-  ## Sets the option `name` to `option` on `config`. Returns nothing or
-  ## raises `OperationError` if the name is unknown or the value is invalid.
-  ## Call this before passing the Config to `newDatabase`.
+  ## Sets the option `name` to `option` on `config`. Call this before passing
+  ## the Config to `newDatabase`.
+  ##
+  ## Raises `OperationError` right away when DuckDB rejects the value for a
+  ## known option (e.g. `threads = "many"`), and for some session-only
+  ## settings (such as `enable_progress_bar`) — set those with SQL `SET` on a
+  ## connection instead. An unknown option name is *not* rejected here:
+  ## `newDatabase` raises `OperationError` for it when the database opens.
 
   runnableExamples:
     let conf = newConfig()
@@ -25,7 +30,8 @@ proc setConfig*(config: Config, name: string, option: string) =
 
   check(
     duckdbSetConfig(config.rawHandle, name.cstring, option.cstring),
-    fmt"Unrecognized configuration option {name}",
+    fmt"Cannot set configuration option '{name}' to '{option}': the value " &
+      "is invalid, or the option can only be set with SQL SET on a connection",
   )
 
 proc newConfig*(): Config =
@@ -39,8 +45,10 @@ proc newConfig*(): Config =
   check(duckdbCreateConfig(result.handle.addr), "Failed to create config")
 
 proc newConfig*(values: ConfigValues): Config =
-  ## Creates a configuration pre-filled from the option `values` table.
-  ## All keys must be valid DuckDB option names or the construction raises.
+  ## Creates a configuration pre-filled from the option `values` table by
+  ## calling `setConfig` for each pair, so an invalid value for a known option
+  ## raises `OperationError` here. Unknown option names are only rejected
+  ## later, by `newDatabase` (see `setConfig`).
 
   runnableExamples:
     import std/tables

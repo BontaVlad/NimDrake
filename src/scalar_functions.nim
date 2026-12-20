@@ -7,9 +7,29 @@
 ## proc stays a plain, unit-testable Nim proc.
 ##
 ## See the `registerScalar` macro for the full usage, NULL, and type contracts.
-import std/[macros, strformat]
+import std/[macros, strformat, options]
 import /[ffi, database, types, qresult, exceptions]
 import /tools/wrench
+
+proc optionInnerType(t: NimNode): NimNode =
+  ## Returns the inner `T` of an `Option[T]` type node; nil otherwise.
+  if t.kind == nnkBracketExpr and t.len == 2:
+    let head = t[0]
+    let headSym = if head.kind == nnkSym: head
+                  elif head.kind == nnkTypeOfExpr and head[0].kind == nnkSym: head[0]
+                  else: nil
+    if headSym != nil and headSym.strVal == "Option":
+      return t[1]
+  nil
+
+proc unwrapTypeDesc(n: NimNode): NimNode =
+  ## `getTypeInst` of a sym nested inside a generic bracket can resolve to
+  ## `typeDesc[T]` instead of `T`; strip that wrapper.
+  var t = getTypeInst(n)
+  while t.kind == nnkBracketExpr and t.len == 2 and
+      t[0].kind == nnkSym and t[0].strVal == "typeDesc":
+    t = t[1]
+  t
 
 type
   ScalarFunctionBase* = object of RootObj ## Owns a DuckDB scalar-function
@@ -59,14 +79,31 @@ macro registerScalar*(con: typed, procSym: typed): untyped =
   ## bound to compile-time-dispatched `Vector[kt]` views, builds the
   ## `ScalarFunction`, and registers it against `con`.
   ##
-  ## NULL contract: SQL null-propagating. If ANY input cell is NULL the body
-  ## is NOT called and the output cell is NULL. Use `Option[T]` params (planned,
-  ## v2) for null-aware bodies.
+  ## NULL contract: by default, SQL null-propagating. If ANY input cell is NULL
+  ## the body is NOT called and the output cell is NULL. To handle NULLs
+  ## yourself, use `Option[T]` parameters and/or an `Option[T]` return type:
+  ##
+  ## - An `Option[T]` parameter receives `none(T)` for a NULL cell and
+  ##   `some(value)` otherwise. When at least one parameter is `Option[T]`,
+  ##   DuckDB special handling is enabled so NULLs reach the wrapper. Plain
+  ##   (non-Option) parameters still propagate: if one of them is NULL the body
+  ##   is not called and the output is NULL.
+  ## - An `Option[T]` return type writes NULL when the proc returns `none`, and
+  ##   the unwrapped value when it returns `some(v)`.
+  ##
+  ## Example:
+  ##   import std/options
+  ##   proc coalesceLabel(s: Option[string]): string =
+  ##     if s.isSome: s.get else: "missing"
+  ##   proc safeDiv(a, b: int64): Option[float64] =
+  ##     if b == 0: none(float64) else: some(a.float64 / b.float64)
   ##
   ## Type contract: param/return types must be supported by `duckTypeDotExpr`
   ## (bool, ints, uints, floats, string, ``seq[byte]``, Timestamp/DateTime, Time,
-  ## TimeInterval, Int128, UInt128, Uuid). Decimal/Enum/complex kinds are
-  ## rejected at compile time. Zero-param procs are allowed (constant function).
+  ## TimeInterval, Int128, UInt128, Uuid). `Option[T]` wraps the same scalar
+  ## types; nested `Option` and unsupported element types are rejected at
+  ## compile time. Decimal/Enum/complex kinds are rejected at compile time.
+  ## Zero-param procs are allowed (constant function).
   ##
   ## Exception contract: if the body raises, the wrapper calls
   ## `duckdb_scalar_function_set_error` with `currentExceptionMsg()` and aborts.
@@ -83,20 +120,60 @@ macro registerScalar*(con: typed, procSym: typed): untyped =
   if formalParams[0].kind == nnkEmpty:
     error("registerScalar proc must have a non-void return type.", procSym)
   let retTypeNode = getTypeInst(formalParams[0])
-  let retKt = duckTypeDotExpr(retTypeNode)
+  var retKt: NimNode
+  var retIsOption = false
+  block:
+    let optInner = optionInnerType(retTypeNode)
+    if not optInner.isNil:
+      retIsOption = true
+      if not optionInnerType(optInner).isNil:
+        error("registerScalar: nested Option[Option[T]] return type is not supported.",
+          formalParams[0])
+      retKt = duckTypeDotExpr(unwrapTypeDesc(optInner))
+      if retKt.isNil:
+        error("registerScalar: unsupported Option return element type: " &
+          repr(optInner), formalParams[0])
+    else:
+      retKt = duckTypeDotExpr(retTypeNode)
+      if retKt.isNil:
+        error("registerScalar: unsupported return type: " &
+          repr(retTypeNode), formalParams[0])
 
-  # params — collect (sym, kt) pairs, reject defaults
-  type Param = tuple[sym: NimNode, kt: NimNode, borrowed: bool]
+  # params — collect (sym, type, kt) tuples, reject defaults
+  type Param = tuple[sym: NimNode, ty: NimNode, kt: NimNode,
+                     borrowed: bool, isOption: bool]
   var params: seq[Param]
+  var hasOptionParam = false
   for j in 1 ..< formalParams.len:
     let id = formalParams[j]
     if id[^1].kind != nnkEmpty:
       error("registerScalar proc params cannot have default values.", id)
     let tyNode = getTypeInst(id[^2])
-    let kt = duckTypeDotExpr(tyNode)
-    let borrowed = repr(tyNode) == "DuckStringRef"
+    let optInner = optionInnerType(tyNode)
+    var ty: NimNode
+    var kt: NimNode
+    var borrowed: bool
+    var isOption = false
+    if not optInner.isNil:
+      isOption = true
+      hasOptionParam = true
+      if not optionInnerType(optInner).isNil:
+        error("registerScalar: nested Option[Option[T]] parameter is not supported.", id)
+      let unwrapped = unwrapTypeDesc(optInner)
+      ty = optInner
+      kt = duckTypeDotExpr(unwrapped)
+      if kt.isNil:
+        error("registerScalar: unsupported Option parameter element type: " &
+          repr(optInner), id)
+      borrowed = repr(unwrapped) == "DuckStringRef"
+    else:
+      ty = tyNode
+      kt = duckTypeDotExpr(tyNode)
+      if kt.isNil:
+        error("registerScalar: unsupported parameter type: " & repr(tyNode), id)
+      borrowed = repr(tyNode) == "DuckStringRef"
     for k in 0 ..< id.len - 2:
-      params.add((id[k], kt, borrowed))
+      params.add((id[k], ty, kt, borrowed, isOption))
 
   # wrapper proc — gensymmed, cdecl, local
   let wrapperSym = genSym(nskProc, "scalarWrapper_" & nameStr)
@@ -135,8 +212,13 @@ macro registerScalar*(con: typed, procSym: typed): untyped =
   # per-row loop — if null then setNull else try-write
   let loopBody = newStmtList()
 
+  # Plain (non-Option) params keep SQL null propagation: if any of them is
+  # NULL the body is not called. With no Option params this covers every input,
+  # exactly as before.
   var nullCheck: NimNode = nil
-  for pSym in inputIdents:
+  for j, pSym in inputIdents:
+    if hasOptionParam and params[j].isOption:
+      continue
     let term = nnkPrefix.newTree(ident"not",
       newCall(newDotExpr(pSym, ident"valid"), iSym))
     if nullCheck.isNil:
@@ -144,20 +226,55 @@ macro registerScalar*(con: typed, procSym: typed): untyped =
     else:
       nullCheck = nnkInfix.newTree(ident"or", nullCheck, term)
 
-  # callArgs: p0[i], p1[i], …
+  # callArgs: p0[i], p1[i], … (or an Option binding per Option param)
   # Profiling hot path: an owning string argument decodes and allocates once
   # per valid row. DuckStringRef keeps this generated callback zero-copy; see
   # bench_callbacks/scalar_owning and scalar_borrowed.
   var callArgs: seq[NimNode]
+  var optionLets: seq[NimNode]
   for j, pi in inputIdents:
-    if params[j].borrowed:
+    if params[j].isOption:
+      let optSym = genSym(nskLet, "optArg" & $j)
+      let valueExpr =
+        if params[j].borrowed:
+          newCall(newDotExpr(pi, ident"borrow"), iSym)
+        else:
+          nnkBracketExpr.newTree(pi, iSym)
+      let someCall = newCall(
+        nnkBracketExpr.newTree(bindSym"some", params[j].ty), valueExpr)
+      let noneCall = newCall(
+        nnkBracketExpr.newTree(bindSym"none", params[j].ty))
+      optionLets.add(newLetStmt(optSym, nnkIfExpr.newTree(
+        nnkElifExpr.newTree(
+          newCall(newDotExpr(pi, ident"valid"), iSym), someCall),
+        nnkElseExpr.newTree(noneCall))))
+      callArgs.add(optSym)
+    elif params[j].borrowed:
       callArgs.add(newCall(newDotExpr(pi, ident"borrow"), iSym))
     else:
       callArgs.add(nnkBracketExpr.newTree(pi, iSym))
-  let write = nnkAsgn.newTree(
-    nnkBracketExpr.newTree(outVecSym, iSym),
-    newCall(procSym, callArgs))
-  let tryBody = newStmtList(write)
+
+  let tryBody = newStmtList()
+  for stmt in optionLets:
+    tryBody.add(stmt)
+  if retIsOption:
+    let resSym = genSym(nskLet, "res")
+    tryBody.add(newLetStmt(resSym, newCall(procSym, callArgs)))
+    let writeSome = nnkAsgn.newTree(
+      nnkBracketExpr.newTree(outVecSym, iSym),
+      newCall(newDotExpr(resSym, bindSym"get")))
+    let writeNull = newCall(newDotExpr(outVecSym, ident"setNull"), iSym)
+    tryBody.add(nnkIfStmt.newTree(
+      nnkElifBranch.newTree(
+        newCall(newDotExpr(resSym, bindSym"isSome")),
+        newStmtList(writeSome)),
+      nnkElse.newTree(newStmtList(writeNull))))
+  else:
+    let write = nnkAsgn.newTree(
+      nnkBracketExpr.newTree(outVecSym, iSym),
+      newCall(procSym, callArgs))
+    tryBody.add(write)
+
   let excBody = newStmtList(
     newCall(bindSym"duckdb_scalar_function_set_error",
       infoSym,
@@ -166,7 +283,7 @@ macro registerScalar*(con: typed, procSym: typed): untyped =
   let exceptBranch = nnkExceptBranch.newTree(excBody)
 
   if nullCheck.isNil:
-    # zero-param scalar — no null check, just try/write per row
+    # zero-arg or all-Option params — no plain null check, just try/write per row
     loopBody.add(nnkTryStmt.newTree(tryBody, exceptBranch))
   else:
     loopBody.add(nnkIfStmt.newTree(
@@ -212,6 +329,12 @@ macro registerScalar*(con: typed, procSym: typed): untyped =
   buildStmts.add(
     newCall(bindSym"duckdb_scalar_function_set_function",
       newDotExpr(fSym, ident"handle"), wrapperSym))
+  if hasOptionParam:
+    # Pass NULL cells through to the wrapper; Option params bind none(T) and
+    # plain params are still checked for NULL per row.
+    buildStmts.add(
+      newCall(bindSym"duckdb_scalar_function_set_special_handling",
+        newDotExpr(fSym, ident"handle")))
   buildStmts.add(
     newCall(bindSym"register", con, fSym))
 

@@ -20,6 +20,24 @@
 ##   for chunk in conn.execute(""" SELECT * FROM "5" """):
 ##     assert chunk.bindAs(0, DuckType.BigInt).toSeq == @[0'i64, 1, 2, 3, 4]
 ##
+## Pass per-scan settings as a third argument of a `ref object of RootObj` type:
+##
+## .. code-block:: nim
+##
+##   type ScanConfig = ref object of RootObj
+##     prefix: string
+##
+##   proc prefixedScan(info: ReplacementScanInfo, tableName: string,
+##                     cfg: ScanConfig) =
+##     if tableName.startsWith(cfg.prefix):
+##       info.setFunctionName("range")
+##       info.addParameter(parseInt(tableName[cfg.prefix.len .. ^1]).int64)
+##
+##   registerReplacementScan(db, prefixedScan, ScanConfig(prefix: "num_"))
+##
+## The callback runs on DuckDB worker threads, possibly concurrently, so treat
+## the settings object as read-only.
+##
 ## Thread-safety: replacement scans are registered on the Database (not
 ## Connection) and DuckDB may invoke the callback from any thread running a
 ## query. Ensure your callback is thread-safe.
@@ -206,22 +224,34 @@ proc register*(db: Database, scan: ReplacementScan) =
 # Macro: registerReplacementScan
 # ---------------------------------------------------------------------------
 
-macro registerReplacementScan*(db: typed, procSym: typed): untyped =
-  ## Registers a plain Nim `proc` as a replacement scan. The proc receives the
-  ## table name and, via `setFunctionName` / `addParameter`, rewrites the
-  ## lookup into a table-function call:
-  ##
-  ## .. code-block:: nim
-  ##
-  ##    proc scan(info: ReplacementScanInfo, tableName: string) =
-  ##      if tableName[0] in {'0'..'9'}:
-  ##        info.setFunctionName("range")
-  ##        info.addParameter(parseInt(tableName))
-  ##    registerReplacementScan(db, scan)
-  ##
-  ## Returning without calling `setFunctionName` lets the next scan (or the
-  ## catalog lookup) handle the name. The proc runs on a DuckDB worker thread
-  ## and must be thread-safe.
+proc isRefObjectOfRootObj(n: NimNode): bool =
+  ## True when `n`'s type is a `ref` object type inheriting from `RootObj`.
+  var impl = getTypeImpl(n)
+  if impl.kind != nnkRefTy:
+    return false
+  var obj = impl[0]
+  if obj.kind != nnkObjectTy:
+    obj = getTypeImpl(obj)
+  if obj.kind != nnkObjectTy:
+    return false
+  var cur = obj
+  while true:
+    if cur.len < 2 or cur[1].kind != nnkOfInherit or cur[1].len == 0:
+      return false
+    let parent = cur[1][0]
+    if parent.repr == "RootObj":
+      return true
+    var parentImpl = getTypeImpl(parent)
+    if parentImpl.kind == nnkRefTy:
+      parentImpl = parentImpl[0]
+    if parentImpl.kind != nnkObjectTy:
+      parentImpl = getTypeImpl(parentImpl)
+    if parentImpl.kind != nnkObjectTy:
+      return false
+    cur = parentImpl
+
+proc registerReplacementScanImpl(db, procSym, data: NimNode,
+                                  hasData: bool): NimNode =
   let procDef = procSym.getImpl
   if procDef.kind != nnkProcDef:
     error("registerReplacementScan expects a proc; got " & $procDef.kind, procSym)
@@ -241,7 +271,13 @@ macro registerReplacementScan*(db: typed, procSym: typed): untyped =
     error(
       "registerReplacementScan proc must have 2 params " &
       "(info: ReplacementScanInfo, tableName: string) " &
-      "or 3 params (info, tableName, data: pointer).",
+      "or 3 params (info, tableName, data: pointer or ref object of RootObj).",
+      procSym)
+
+  if hasData and paramCount != 3:
+    error(
+      "registerReplacementScan with data requires a proc with 3 params " &
+      "(info: ReplacementScanInfo, tableName: string, data).",
       procSym)
 
   let p1Type = repr(getTypeInst(formalParams[1][^2]))
@@ -256,12 +292,31 @@ macro registerReplacementScan*(db: typed, procSym: typed): untyped =
       "Second param must be string, got: " & p2Type,
       formalParams[2][0])
 
+  var p3IsPointer = false
+  var p3Type: NimNode = nil
   if paramCount == 3:
-    let p3Type = repr(getTypeInst(formalParams[3][^2]))
-    if p3Type != "pointer":
+    let p3TypeNode = formalParams[3][^2]
+    p3Type = getTypeInst(p3TypeNode)
+    if repr(p3Type) == "pointer":
+      p3IsPointer = true
+    elif not isRefObjectOfRootObj(p3TypeNode):
       error(
-        "Third param must be pointer, got: " & p3Type,
+        "Third param must be pointer or a ref object type inheriting RootObj, " &
+        "got: " & repr(p3Type),
         formalParams[3][0])
+
+  if hasData and data.kind != nnkNilLit:
+    if not isRefObjectOfRootObj(data):
+      error(
+        "registerReplacementScan data must be a ref object type inheriting " &
+        "RootObj, got: " & repr(getTypeInst(data)),
+        data)
+    if paramCount == 3 and not p3IsPointer and
+        not sameType(getTypeInst(data), p3Type):
+      error(
+        "registerReplacementScan data type " & repr(getTypeInst(data)) &
+        " does not match third param type " & repr(p3Type),
+        data)
 
   let wrapperSym = genSym(nskProc, "replacementScanWrapper_" & nameStr)
   let infoSym = ident"info"
@@ -270,7 +325,10 @@ macro registerReplacementScan*(db: typed, procSym: typed): untyped =
 
   var callArgs = @[infoSym, tableNameSym]
   if paramCount == 3:
-    callArgs.add(dataSym)
+    if p3IsPointer:
+      callArgs.add(dataSym)
+    else:
+      callArgs.add(nnkCast.newTree(p3Type, dataSym))
 
   let wrapperBody = newStmtList()
   let tryBody = newStmtList(newCall(procSym, callArgs))
@@ -295,9 +353,49 @@ macro registerReplacementScan*(db: typed, procSym: typed): untyped =
 
   let scanSym = genSym(nskLet, "scan")
   let regBlock = newStmtList()
+  var scanArgs = @[nnkExprEqExpr.newTree(ident"callback", wrapperSym)]
+  if hasData:
+    scanArgs.add(nnkExprEqExpr.newTree(ident"extraData", data))
   regBlock.add(newLetStmt(scanSym,
-    newCall(bindSym"newReplacementScan",
-      nnkExprEqExpr.newTree(ident"callback", wrapperSym))))
+    newCall(bindSym"newReplacementScan", scanArgs)))
   regBlock.add(newCall(bindSym"register", db, scanSym))
 
   result = newStmtList(wrapperProc, regBlock)
+
+macro registerReplacementScan*(db: typed, procSym: typed): untyped =
+  ## Registers a plain Nim `proc` as a replacement scan. The proc receives the
+  ## table name and, via `setFunctionName` / `addParameter`, rewrites the
+  ## lookup into a table-function call:
+  ##
+  ## .. code-block:: nim
+  ##
+  ##    proc scan(info: ReplacementScanInfo, tableName: string) =
+  ##      if tableName[0] in {'0'..'9'}:
+  ##        info.setFunctionName("range")
+  ##        info.addParameter(parseInt(tableName))
+  ##    registerReplacementScan(db, scan)
+  ##
+  ## The proc may take a third parameter, either `pointer` or a ref object type
+  ## inheriting `RootObj`. With the 3-argument overload below it receives the
+  ## settings object passed there (otherwise the third parameter is `nil`).
+  ## Returning without calling `setFunctionName` lets the next scan (or the
+  ## catalog lookup) handle the name. The proc runs on a DuckDB worker thread,
+  ## possibly concurrently, so it must be thread-safe and treat its data as
+  ## read-only.
+  registerReplacementScanImpl(db, procSym, newEmptyNode(), hasData = false)
+
+macro registerReplacementScan*(db: typed, procSym: typed,
+                              data: typed): untyped =
+  ## Like `registerReplacementScan(db, procSym)`, and also passes `data` (a
+  ## value of a ref object type inheriting `RootObj`) to the proc's third
+  ## parameter. If that parameter is a ref type, it must match the static type
+  ## of `data`:
+  ##
+  ## .. code-block:: nim
+  ##
+  ##    type ScanConfig = ref object of RootObj
+  ##      prefix: string
+  ##    proc scan(info: ReplacementScanInfo, tableName: string, cfg: ScanConfig) =
+  ##      discard
+  ##    registerReplacementScan(db, scan, ScanConfig(prefix: "num_"))
+  registerReplacementScanImpl(db, procSym, data, hasData = true)

@@ -164,6 +164,15 @@ proc fromDuckTime*(micros: int64): Time {.inline.} =
 
 proc fromDuckTimestampS*(raw: int64): DateTime {.inline.} =
   ## Decodes a COUNT-based DuckDB `TIMESTAMP_S` (seconds since epoch).
+  ##
+  ## DuckDB's negative infinity sentinel (``-high(int64)``) and values within
+  ## a day of ``low(int64)`` cannot round-trip through `std/times` without an
+  ## overflow in `inZone`; they decode to an uninitialized `DateTime`, which
+  ## the formatter renders as ``-infinity``.
+  const maxEpochDay = high(int64) div 86_400
+  let epochDay = floorDiv(raw, 86_400)
+  if epochDay < -maxEpochDay or epochDay > maxEpochDay:
+    return default(DateTime)
   fromUnix(raw).inZone(utc())
 
 proc fromDuckTimestampMs*(raw: int64): DateTime {.inline.} =
@@ -191,7 +200,8 @@ proc fromDuckTimestampTz*(raw: int64): ZonedTime {.inline.} =
   ## Decodes a DuckDB `TIMESTAMP WITH TIME ZONE`: microseconds since epoch in
   ## UTC. The zone offset is not part of the stored value; `utcOffset` is
   ## always 0 on read.
-  let (s, us) = divMod(raw, 1_000_000)
+  let s = floorDiv(raw, 1_000_000)
+  let us = floorMod(raw, 1_000_000)
   ZonedTime(time: initTime(s, us * 1_000), utcOffset: 0, isDst: false)
 
 proc fromDuckUuid*(raw: duckdb_hugeint): Uuid {.inline.} =
@@ -325,6 +335,7 @@ proc toDuckDecimal*(val: DecimalType, width: int8, scale: int8): Int128 {.inline
   var seenDot = false
   var fracDst = 0
   var neg = false
+  var dropped = '\0'
   for i in 0 ..< s.len:
     case s[i]
     of '-':
@@ -333,9 +344,13 @@ proc toDuckDecimal*(val: DecimalType, width: int8, scale: int8): Int128 {.inline
     of '.':
       seenDot = true
     of '0' .. '9':
-      unscaled.add s[i]
-      if seenDot:
+      if not seenDot:
+        unscaled.add s[i]
+      elif fracDst < scale:
+        unscaled.add s[i]
         inc fracDst
+      elif dropped == '\0':
+        dropped = s[i]
     else: discard
   while fracDst < scale:
     unscaled.add '0'
@@ -345,6 +360,8 @@ proc toDuckDecimal*(val: DecimalType, width: int8, scale: int8): Int128 {.inline
   var r = zero(Int128)
   for c in unscaled:
     r = r * i128(10) + i128(ord(c) - ord('0'))
+  if dropped >= '5':
+    inc r
   if neg:
     r = -r
   result = r

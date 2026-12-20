@@ -52,6 +52,11 @@ proc initTable*(q: sink QResult[Streaming]): Table {.inline.} =
   ## Materializes a streaming result, then wraps it like `initTable`.
   initTable(q.materialize())
 
+proc initTable*(q: var QResult[Streaming]): Table {.inline.} =
+  ## Consumes a named streaming result by moving it; after the call `q` is
+  ## moved-from. Equivalent to `initTable(move q)`.
+  initTable(move q)
+
 proc len*(t: Table): int {.inline.} =
   ## Total row count across all chunks.
   t.offsets[^1]

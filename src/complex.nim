@@ -11,6 +11,8 @@
 ## materializer. Fully generic row-by-row materialization with inline scalar
 ## values and recursively allocated containers.
 ## For ad-hoc querying where the column shape is not known statically.
+## The one-argument ``toNimValue(value)`` overload converts Nim values in the
+## other direction for schema-aware appending.
 ##
 ## ``NimValue`` preserves integer widths losslessly: signed 64-bit values map
 ## to ``nvInt``, unsigned 64-bit to ``nvUInt``, and HUGEINT to ``nvHuge``
@@ -20,7 +22,7 @@
 ## The zero-copy descent procs in ``qresult.nim`` remain the hot path for
 ## performance-sensitive code.
 
-import std/[tables, hashes, times, options]
+import std/[tables, hashes, times, options, strutils]
 import nint128
 
 import /[ffi, types, qresult, codec]
@@ -204,6 +206,132 @@ func hash*(v: NimValue): Hash =
   of nvNull: discard
   result = !$result
 
+proc appendPaddedDigits(dest: var string, value: int64, width: int) =
+  ## Appends a non-negative integer padded with leading zeroes to `width`.
+  var buf: array[24, char]
+  var n = value
+  var count = 0
+  if n == 0:
+    buf[0] = '0'
+    count = 1
+  else:
+    while n > 0:
+      buf[count] = char(ord('0') + int(n mod 10))
+      n = n div 10
+      inc count
+  for _ in count ..< width:
+    dest.add '0'
+  for i in countdown(count - 1, 0):
+    dest.add buf[i]
+
+proc appendTemporalYear(dest: var string, year: int) =
+  ## DuckDB prints proleptic years padded to four digits; year 0 is 1 BC.
+  if year <= 0:
+    appendPaddedDigits(dest, int64(1) - int64(year), 4)
+  else:
+    appendPaddedDigits(dest, int64(year), 4)
+
+proc appendTemporalDate(dest: var string, year, month, day: int) =
+  appendTemporalYear(dest, year)
+  dest.add '-'
+  appendPaddedDigits(dest, int64(month), 2)
+  dest.add '-'
+  appendPaddedDigits(dest, int64(day), 2)
+  if year <= 0:
+    dest.add " (BC)"
+
+proc appendTemporalFraction(dest: var string, nanos, digits: int) =
+  ## Appends a fractional second (``.`` included) trimmed of trailing zeroes.
+  ## `digits` selects precision (3, 6, or 9).
+  if digits <= 0:
+    return
+  var buf: array[9, char]
+  var n = nanos
+  for i in countdown(8, 0):
+    buf[i] = char(ord('0') + (n mod 10))
+    n = n div 10
+  var last = digits - 1
+  while last >= 0 and buf[last] == '0':
+    dec last
+  if last >= 0:
+    dest.add '.'
+    for i in 0 .. last:
+      dest.add buf[i]
+
+proc appendTemporalTime(dest: var string, secsOfDay: int64, nanos,
+                        fracDigits: int) =
+  let total = ((secsOfDay mod 86_400) + 86_400) mod 86_400
+  appendPaddedDigits(dest, total div 3600, 2)
+  dest.add ':'
+  appendPaddedDigits(dest, (total mod 3600) div 60, 2)
+  dest.add ':'
+  appendPaddedDigits(dest, total mod 60, 2)
+  appendTemporalFraction(dest, nanos, fracDigits)
+
+proc appendTemporalDateTime(dest: var string, dt: DateTime,
+                            fracDigits: int) =
+  appendTemporalDate(dest, dt.year, ord(dt.month), int(dt.monthday))
+  dest.add ' '
+  let secsOfDay = int64(dt.hour) * 3600 + int64(dt.minute) * 60 +
+                  int64(dt.second)
+  appendTemporalTime(dest, secsOfDay, int(dt.nanosecond), fracDigits)
+
+proc appendTemporalOffset(dest: var string, offsetSeconds: int) =
+  var off = offsetSeconds
+  if off < 0:
+    dest.add '-'
+    off = -off
+  else:
+    dest.add '+'
+  appendPaddedDigits(dest, int64(off div 3600), 2)
+  let mins = (off mod 3600) div 60
+  if mins != 0:
+    dest.add ':'
+    appendPaddedDigits(dest, int64(mins), 2)
+
+proc appendIntervalTime(timeMicros: int64, dest: var string) =
+  var magnitude = timeMicros
+  if magnitude < 0:
+    dest.add '-'
+    magnitude = -magnitude
+  let micros = magnitude mod 1_000_000
+  let totalSeconds = magnitude div 1_000_000
+  appendPaddedDigits(dest, totalSeconds div 3600, 2)
+  dest.add ':'
+  appendPaddedDigits(dest, (totalSeconds mod 3600) div 60, 2)
+  dest.add ':'
+  appendPaddedDigits(dest, totalSeconds mod 60, 2)
+  appendTemporalFraction(dest, int(micros) * 1000, 6)
+
+proc appendInterval(dest: var string, ti: TimeInterval) =
+  var parts = 0
+  let totalMonths = int64(ti.years) * 12 + int64(ti.months)
+  let years = totalMonths div 12
+  let months = totalMonths mod 12
+  template addUnit(value: int64, singular, plural: string) =
+    if value != 0:
+      if parts > 0:
+        dest.add ' '
+      dest.add $value
+      dest.add ' '
+      dest.add(if abs(value) == 1: singular else: plural)
+      inc parts
+  addUnit(years, "year", "years")
+  addUnit(months, "month", "months")
+  addUnit(int64(ti.days) + int64(ti.weeks) * 7, "day", "days")
+  let timeMicros = int64(ti.hours) * 3_600_000_000 +
+                   int64(ti.minutes) * 60_000_000 +
+                   int64(ti.seconds) * 1_000_000 +
+                   int64(ti.milliseconds) * 1_000 +
+                   int64(ti.microseconds) +
+                   int64(ti.nanoseconds) div 1_000
+  if timeMicros != 0:
+    if parts > 0:
+      dest.add ' '
+    appendIntervalTime(timeMicros, dest)
+  elif parts == 0:
+    dest.add "00:00:00"
+
 proc appendFormat(result: var string, v: NimValue, quoteStr: bool) =
   proc formatUuid(value: Uuid): string =
     const hex = "0123456789abcdef"
@@ -237,23 +365,80 @@ proc appendFormat(result: var string, v: NimValue, quoteStr: bool) =
   of nvFloat:
     result.add $v.floatVal
   of nvTimestamp:
-    result.add $v.timestampVal
+    let dt = DateTime(v.timestampVal)
+    let t = dt.toTime
+    let unix = t.toUnix
+    let nanos = int(t.nanosecond)
+    if unix == 9_223_372_036_854'i64 and nanos == 775_807_000:
+      result.add "infinity"
+    elif unix == -9_223_372_036_855'i64 and nanos == 224_193_000:
+      result.add "-infinity"
+    else:
+      appendTemporalDateTime(result, dt, 6)
   of nvTimestampS:
-    result.add $v.timestampSVal
+    let dt = v.timestampSVal
+    if not dt.isInitialized:
+      result.add "-infinity"
+    else:
+      let unix = dt.toTime.toUnix
+      if unix == high(int64):
+        result.add "infinity"
+      elif unix == -high(int64):
+        result.add "-infinity"
+      else:
+        appendTemporalDateTime(result, dt, 0)
   of nvTimestampMs:
-    result.add $v.timestampMsVal
+    let dt = v.timestampMsVal
+    let t = dt.toTime
+    let unix = t.toUnix
+    let nanos = int(t.nanosecond)
+    if unix == 9_223_372_036_854_775'i64 and nanos == 807_000_000:
+      result.add "infinity"
+    elif unix == -9_223_372_036_854_776'i64 and nanos == 193_000_000:
+      result.add "-infinity"
+    else:
+      appendTemporalDateTime(result, dt, 3)
   of nvTimestampNs:
-    result.add $v.timestampNsVal
+    let dt = v.timestampNsVal
+    let t = dt.toTime
+    let unix = t.toUnix
+    let nanos = int(t.nanosecond)
+    if unix == 9_223_372_036'i64 and nanos == 854_775_807:
+      result.add "infinity"
+    elif unix == -9_223_372_037'i64 and nanos == 145_224_193:
+      result.add "-infinity"
+    else:
+      appendTemporalDateTime(result, dt, 9)
   of nvDate:
-    result.add $v.dateVal
+    let dt = v.dateVal
+    let unix = dt.toTime.toUnix
+    if unix == 185_542_587_100_800'i64:
+      result.add "infinity"
+    elif unix == -185_542_587_100_800'i64:
+      result.add "-infinity"
+    else:
+      appendTemporalDate(result, dt.year, ord(dt.month), int(dt.monthday))
   of nvTime:
-    result.add $v.timeVal
+    appendTemporalTime(result, v.timeVal.toUnix,
+      int(v.timeVal.nanosecond), 6)
   of nvTimeTz:
-    result.add $v.timeTzVal
+    appendTemporalTime(result, v.timeTzVal.time.toUnix,
+      int(v.timeTzVal.time.nanosecond), 6)
+    appendTemporalOffset(result, v.timeTzVal.utcOffset)
   of nvTimestampTz:
-    result.add $v.timestampTzVal
+    let tz = v.timestampTzVal
+    let t = tz.time
+    let unix = t.toUnix
+    let nanos = int(t.nanosecond)
+    if unix == 9_223_372_036_854'i64 and nanos == 775_807_000:
+      result.add "infinity"
+    elif unix == -9_223_372_036_855'i64 and nanos == 224_193_000:
+      result.add "-infinity"
+    else:
+      appendTemporalDateTime(result, t.inZone(utc()), 6)
+      result.add "+00"
   of nvInterval:
-    result.add $v.intervalVal
+    appendInterval(result, v.intervalVal)
   of nvDecimal:
     appendDuckDecimal(result, v.decimalRaw, v.decimalScale)
   of nvEnum:
@@ -460,6 +645,90 @@ proc toNimValue*(cv: ColumnView, i: int): NimValue =
   else:
     raise newException(ValueError,
                        "unsupported DuckDB type for materialization: " & $cv.kind)
+
+proc toNimValue*[T](value: T): NimValue =
+  ## Converts a Nim value into a `NimValue` for binding or schema-aware
+  ## appending. Supports booleans, integers, floats, strings, `seq[byte]`
+  ## blobs, temporals, `Int128`/`UInt128`, `Uuid`, enums, `DecimalType`
+  ## (carried as its decimal string so DuckDB rescales it to the target
+  ## `DECIMAL(w, s)`), `Option[T]` (`none` becomes `nvNull`), `seq[T]` as
+  ## `nvList`, objects and tuples as `nvStruct` with their field names, and
+  ## `Table`/`OrderedTable` as `nvMap`; containers recurse. Pass the result to
+  ## `toDuckValue(nv, logicalType)` or `append(appender, nv, logicalType)`
+  ## when a target schema is available.
+  when T is NimValue:
+    result = value
+  elif T is Option:
+    type Inner = typeof(default(T).get())
+    if value.isSome:
+      result = toNimValue(Inner(value.get))
+    else:
+      result = NimValue(kind: nvNull)
+  elif T is bool:
+    result = NimValue(kind: nvBool, boolVal: value)
+  elif T is enum:
+    var labels = newSeq[string]()
+    for item in low(T)..high(T):
+      labels.add($item)
+    var labelRef: ref seq[string]
+    new(labelRef)
+    labelRef[] = labels
+    result = NimValue(kind: nvEnum,
+      enumVal: uint(ord(value) - ord(low(T))), enumLabels: labelRef)
+  elif T is int8 or T is int16 or T is int32 or T is int64 or T is int:
+    result = NimValue(kind: nvInt, intVal: int64(value))
+  elif T is uint8 or T is uint16 or T is uint32 or T is uint64 or T is uint:
+    result = NimValue(kind: nvUInt, uintVal: uint64(value))
+  elif T is float32 or T is float64:
+    result = NimValue(kind: nvFloat, floatVal: float64(value))
+  elif T is string:
+    result = NimValue(kind: nvString, strVal: value)
+  elif T is seq[byte]:
+    result = NimValue(kind: nvBlob, blobVal: value)
+  elif T is seq:
+    var items = newSeq[NimValue](value.len)
+    for i, item in value:
+      items[i] = toNimValue(item)
+    result = NimValue(kind: nvList, listVal: items)
+  elif T is Table or T is OrderedTable:
+    var pairs = newSeq[(NimValue, NimValue)]()
+    for key, item in value:
+      pairs.add((toNimValue(key), toNimValue(item)))
+    result = NimValue(kind: nvMap, mapVal: pairs)
+  elif T is tuple:
+    var fields = newSeq[(string, NimValue)]()
+    for name, field in fieldPairs(value):
+      fields.add((name, toNimValue(field)))
+    result = NimValue(kind: nvStruct, fields: fields)
+  elif T is DecimalType:
+    result = NimValue(kind: nvString, strVal: $value)
+  elif T is Uuid:
+    result = NimValue(kind: nvUUID, uuidVal: value)
+  elif T is Timestamp:
+    result = NimValue(kind: nvTimestamp, timestampVal: value)
+  elif T is DateTime:
+    result = NimValue(kind: nvTimestamp, timestampVal: Timestamp(value))
+  elif T is Time:
+    result = NimValue(kind: nvTime, timeVal: value)
+  elif T is ZonedTime:
+    result = NimValue(kind: nvTimeTz, timeTzVal: value)
+  elif T is TimeInterval:
+    result = NimValue(kind: nvInterval, intervalVal: value)
+  elif T is Int128:
+    result = NimValue(kind: nvHuge, hugeVal: value)
+  elif T is UInt128:
+    result = NimValue(kind: nvUHuge, uhugeVal: value)
+  elif T is object:
+    const kind = toDuckType(T)
+    when kind == DuckType.Invalid:
+      var fields = newSeq[(string, NimValue)]()
+      for name, field in fieldPairs(value):
+        fields.add((name, toNimValue(field)))
+      result = NimValue(kind: nvStruct, fields: fields)
+    else:
+      {.error: "toNimValue: unsupported scalar object type " & $T.}
+  else:
+    {.error: "toNimValue: unsupported type " & $T.}
 
 type
   NimDecoder = ref object
@@ -997,9 +1266,37 @@ proc valueArray(values: seq[duckdb_value]): ptr duckdb_value {.inline.} =
   if values.len == 0: nil
   else: cast[ptr duckdb_value](values[0].addr)
 
+proc findStructFieldIndex(fields: seq[(string, NimValue)], wanted: string,
+                          allowMatched: seq[bool]): int =
+  ## Exact-match first, then case-insensitive; raises `ValueError` on
+  ## duplicates or ambiguous case-insensitive matches.
+  result = -1
+  for index, field in fields:
+    if field[0] == wanted and (allowMatched.len == 0 or not allowMatched[index]):
+      if result >= 0:
+        raise newException(ValueError,
+          "ambiguous field '" & wanted & "' in STRUCT value")
+      result = index
+  if result >= 0:
+    return
+  for index, field in fields:
+    if cmpIgnoreCase(field[0], wanted) == 0 and
+        (allowMatched.len == 0 or not allowMatched[index]):
+      if result >= 0:
+        raise newException(ValueError,
+          "ambiguous case-insensitive field '" & wanted & "' in STRUCT value")
+      result = index
+
 proc toDuckValue*(nv: NimValue, logicalType: LogicalType): duckdb_value =
   ## Encodes a value against a supplied logical schema. Complex values do not
   ## need first-element type inference when this overload is used.
+  ##
+  ## STRUCT values are matched to the target type's fields by name: exact
+  ## match first, then case-insensitive (ambiguity raises `ValueError`). A
+  ## target field missing from the value becomes NULL; a value field that
+  ## matches no target field raises `ValueError`. Nested children recurse
+  ## with their target logical types, so lists and maps of structs follow the
+  ## same rule.
   if nv.kind == nvNull:
     return duckdb_create_null_value()
   let target = toDuckType(logicalType)
@@ -1146,16 +1443,39 @@ proc toDuckValue*(nv: NimValue, logicalType: LogicalType): duckdb_value =
     result = duckdb_create_list_value(childType.handle, valueArray(values), size.idx_t)
   of DuckType.Struct:
     if nv.kind != nvStruct or logicalType.childTypes == nil or
-        nv.fields.len != logicalType.childTypes[].len:
-      raise newException(ValueError, "STRUCT value does not match schema field count")
-    var values = newSeq[duckdb_value](nv.fields.len)
+        logicalType.childNames == nil:
+      raise newException(ValueError, "STRUCT value does not match schema")
+    let fieldCount = logicalType.childTypes[].len
+    let targetNames = logicalType.childNames[]
+    if targetNames.len != fieldCount:
+      raise newException(ValueError, "STRUCT schema field names are unavailable")
+    var values = newSeq[duckdb_value](fieldCount)
     defer:
       for value in values:
         if value != nil: duckdb_destroy_value(value.addr)
-    for i, field in nv.fields:
-      if logicalType.childNames == nil or logicalType.childNames[][i] != field[0]:
-        raise newException(ValueError, "STRUCT field does not match schema")
-      values[i] = field[1].toDuckValue(logicalChild(logicalType, i))
+    var positional = nv.fields.len == fieldCount
+    if positional:
+      for i in 0 ..< fieldCount:
+        if nv.fields[i][0] != targetNames[i]:
+          positional = false
+          break
+    if positional:
+      for i in 0 ..< fieldCount:
+        values[i] = nv.fields[i][1].toDuckValue(logicalChild(logicalType, i))
+    else:
+      var matched = newSeq[bool](nv.fields.len)
+      for i in 0 ..< fieldCount:
+        let found = findStructFieldIndex(nv.fields, targetNames[i], matched)
+        if found >= 0:
+          matched[found] = true
+          values[i] = nv.fields[found][1].toDuckValue(
+            logicalChild(logicalType, i))
+        else:
+          values[i] = duckdb_create_null_value()
+      for i, field in nv.fields:
+        if not matched[i]:
+          raise newException(ValueError,
+            "STRUCT field '" & field[0] & "' does not match schema")
     result = duckdb_create_struct_value(logicalType.handle, valueArray(values))
   of DuckType.Map:
     if nv.kind != nvMap:
