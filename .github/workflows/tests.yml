@@ -120,3 +120,45 @@ jobs:
         if: runner.os == 'Windows'
         shell: msys2 {0}
         run: just --set mode release test 4 --durations=all
+
+  # narrow (Arrow GLib bindings) is an optional feature, so the main matrix
+  # never builds it. Homebrew ships a current apache-arrow-glib, while on
+  # Ubuntu narrow's own CI has to build GLib 2.86 from source, so macOS is
+  # the cheap place to run these.
+  arrow:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      NIMBLE_USE_SYSTEM_NIM: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install just
+        uses: extractions/setup-just@v2
+
+      - name: Install Arrow GLib
+        run: |
+          brew install apache-arrow-glib pkg-config
+          echo "PKG_CONFIG_PATH=$(brew --prefix libffi)/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      - name: Install DuckDB
+        uses: ./.github/actions/install-duckdb
+        with:
+          cache-suffix: arrow
+
+      - name: Setup Nim
+        uses: ./.github/actions/setup-nim
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install narrow
+        run: nimble install -y --useSystemNim --parser:declarative --features:arrow
+
+      - name: Arrow versions
+        run: pkg-config --modversion arrow-glib arrow-dataset-glib parquet-glib
+
+      - name: Test (arrow)
+        run: just test 4 --features=arrow --durations=all
+
+      - name: Test (arrow, release)
+        run: just --set mode release test 4 --features=arrow --durations=all

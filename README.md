@@ -91,7 +91,11 @@ Arrow GLib development libraries before compiling a project with this feature:
 - `arrow-dataset-glib`
 - `parquet-glib`
 
-The libraries must be discoverable through `pkg-config`.
+Arrow GLib 24 or newer is required. narrow finds the libraries with
+`pkg-config` and adds the compiler and linker flags itself, so your project
+needs no extra flags. For an install outside the default search path, add its
+`lib/pkgconfig` directory to `PKG_CONFIG_PATH` (and build with `-d:narrowRpath`
+if the runtime loader cannot find the libraries either).
 
 ### Optional Arraymancer support
 
