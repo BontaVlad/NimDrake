@@ -175,7 +175,13 @@ proc scanMain(info: FunctionInfo, rawChunk: duckdb_data_chunk) {.cdecl.} =
   # would register an ORC cycle root on this thread and unregister it on the
   # Nim thread when DuckDB destroys the init data.
   var fill {.cursor.} = initData[].fill
-  let n = fill(rawChunk)
+  var n = 0
+  try:
+    n = fill(rawChunk)
+  except CatchableError:
+    # Never let a Nim exception cross the C callback boundary: report it as a
+    # DuckDB error so the query fails cleanly.
+    info.setError(getCurrentExceptionMsg())
   duckdb_data_chunk_set_size(rawChunk, n.idx_t)
 
 # ---------------------------------------------------------------------------

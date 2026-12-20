@@ -16,7 +16,7 @@
 import std/[macros, options, tables, times]
 import nint128
 import uuid4
-import /[ffi, types, qresult, ddl]
+import /[ffi, types, qresult, codec, ddl]
 import /compatibility/decimal_compat
 
 proc checkSeqField[F](name: static string) =
@@ -66,8 +66,12 @@ proc writeScalarValue[kt: static DuckType, F](
     w: var Vector[kt], row: int, val: F) {.inline.} =
   when kt == DuckType.Timestamp:
     when F is Timestamp:
+      requireInitialized(DateTime(val),
+        "register(seq): cannot scan an uninitialized Timestamp field value")
       w[row] = val
     elif F is DateTime:
+      requireInitialized(val,
+        "register(seq): cannot scan an uninitialized DateTime field value")
       w[row] = Timestamp(val)
     else:
       w[row] = val
@@ -95,11 +99,31 @@ type
     ## `seq[T]`. Create one with `toSeqSource`.
     data: seq[T]
 
+proc validateSeqFieldValue[F](val: F) {.inline.} =
+  ## Rejects an uninitialized `DateTime`/`Timestamp` field (or `some` of one)
+  ## before it reaches a DuckDB scan callback.
+  when F is Option:
+    if val.isSome:
+      validateSeqFieldValue(val.get)
+  elif F is Timestamp:
+    requireInitialized(DateTime(val),
+      "register(seq): cannot scan an uninitialized Timestamp field value")
+  elif F is DateTime:
+    requireInitialized(val,
+      "register(seq): cannot scan an uninitialized DateTime field value")
+
 proc toSeqSource*[T: object](values: openArray[T]): SeqSource[T] =
   ## Copies `values` into a new `SeqSource` snapshot. Later changes to the
   ## original sequence are not visible to the registered view; call `register`
-  ## again to refresh it.
-  SeqSource[T](data: @values)
+  ## again to refresh it. Raises `ValueError` when a row holds an uninitialized
+  ## `DateTime`/`Timestamp` field value.
+  var data = newSeq[T](values.len)
+  for index, value in values:
+    for name, field in fieldPairs(value):
+      discard name
+      validateSeqFieldValue(field)
+    data[index] = value
+  SeqSource[T](data: move data)
 
 template isSeqObjectElement*(T: typedesc): bool =
   ## True when `T` is a plain user object type that `register` can scan as a

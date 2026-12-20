@@ -38,7 +38,9 @@ template sqlDefault*(expr: static string) {.pragma.}
   ## Adds `DEFAULT <expr>` to a top-level `createTable` column. `expr` is
   ## spliced into the DDL verbatim as a SQL expression (e.g.
   ## `"current_timestamp"`): pass only trusted constant text, never user
-  ## input. Not valid on nested STRUCT fields.
+  ## input. With `appendRows`, declare the field `Option[T]`: `none` then
+  ## appends the column DEFAULT and `some(v)` writes `v`; a non-`Option` field
+  ## always writes its value. Not valid on nested STRUCT fields.
 
 when defined(nimHasFieldCustomPragmas):
   proc fieldCustomPragmas(field: NimNode): NimNode {.

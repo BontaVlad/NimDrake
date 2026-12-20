@@ -705,8 +705,12 @@ proc toNimValue*[T](value: T): NimValue =
   elif T is Uuid:
     result = NimValue(kind: nvUUID, uuidVal: value)
   elif T is Timestamp:
+    requireInitialized(DateTime(value),
+      "toNimValue: cannot convert an uninitialized Timestamp value")
     result = NimValue(kind: nvTimestamp, timestampVal: value)
   elif T is DateTime:
+    requireInitialized(value,
+      "toNimValue: cannot convert an uninitialized DateTime value")
     result = NimValue(kind: nvTimestamp, timestampVal: Timestamp(value))
   elif T is Time:
     result = NimValue(kind: nvTime, timeVal: value)

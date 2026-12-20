@@ -108,9 +108,12 @@ that struct mapping matches:
 - `notNull` and `unique` add those column constraints.
 - `sqlDefault("current_timestamp")` adds a `DEFAULT` expression. The text is
   spliced into the DDL as SQL, so pass only constant expressions you trust.
+  With `appendRows`, an `Option` field marked `sqlDefault` uses the column
+  `DEFAULT` when it is `none`.
 
-DuckDB fills `created_at` when an `INSERT` omits the column, and inserting a
-duplicate primary key raises `OperationError`.
+Here `createdAt` is an `Option[Timestamp]` left as `none`, so DuckDB fills it
+with `current_timestamp`, and inserting a duplicate primary key raises
+`OperationError`.
 """
 
 nbCodeInBlock:
@@ -118,27 +121,27 @@ nbCodeInBlock:
     id {.primaryKey.}: int64
     fullName {.sqlName: "full_name".}: string
     email {.notNull, unique.}: string
-    createdAt {.sqlDefault: "current_timestamp".}: Timestamp
+    createdAt {.sqlDefault: "current_timestamp".}: Option[Timestamp]
 
   let con = newDatabase().connect()
   con.createTable("user", User)
   echo con.execute("DESCRIBE user")
 
-  con.execute("""
-    INSERT INTO user (id, full_name, email)
-    VALUES (1, 'Ada', 'ada@example.test')
-  """)
+  con.appendRows("user", @[
+    User(id: 1, fullName: "Ada", email: "ada@example.test",
+      createdAt: none(Timestamp)),
+  ])
   try:
-    con.execute("""
-      INSERT INTO user (id, full_name, email)
-      VALUES (1, 'Ada Again', 'ada2@example.test')
-    """)
+    con.appendRows("user", @[
+      User(id: 1, fullName: "Ada Again", email: "ada2@example.test",
+        createdAt: none(Timestamp)),
+    ])
   except OperationError as e:
     echo e.msg
 
-  for user in con.execute("SELECT * FROM user").rows(User):
+  for user in con.execute("SELECT * FROM user ORDER BY id").rows(User):
     echo user.id, " ", user.fullName, " ", user.email,
-      " created=", user.createdAt
+      " created_at set: ", user.createdAt.isSome
 
 nbText: """
 ## Create a table once at startup
