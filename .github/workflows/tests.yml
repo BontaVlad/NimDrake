@@ -172,8 +172,14 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           msys2-shell: ${{ runner.os == 'Windows' }}
 
-      - name: Install package from checkout
-        shell: ${{ runner.os == 'Windows' && 'msys2 {0}' || 'bash' }}
+      # `shell` takes no expressions in a workflow, hence two steps.
+      - name: Install package from checkout (Linux/macOS)
+        if: runner.os != 'Windows'
+        run: nimble install -y --useSystemNim
+
+      - name: Install package from checkout (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
         run: nimble install -y --useSystemNim
 
       - name: Build and run consumer (Linux/macOS)
@@ -278,7 +284,8 @@ jobs:
       - name: Test
         run: |
           set -euo pipefail
-          for t in test_database test_query test_struct_mapping test_scalar_functions; do
+          for t in test_database test_query test_struct_mapping test_scalar_functions \
+              test_ddl test_enum_gaps test_append_bulk; do
             nim c -r --hints:off "tests/$t.nim"
           done
 
