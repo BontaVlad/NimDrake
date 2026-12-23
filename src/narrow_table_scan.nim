@@ -340,11 +340,14 @@ proc newProjectedFiller*(
     n.int
 
 proc newFiller*(src: ArrowScan): FillFn {.gcsafe.} =
+  ## A fresh chunk-filling closure that writes every column.
   var ids = newSeq[int](src.schema.nFields)
   for i in 0 ..< ids.len: ids[i] = i
   src.newProjectedFiller(ids)
 
-proc columns*(src: ArrowScan): seq[Column] = src.cols
+proc columns*(src: ArrowScan): seq[Column] =
+  ## The DuckDB columns of the scanned Arrow data.
+  src.cols
 
 proc cardinality*(src: ArrowScan): Cardinality =
   knownCardinality(src.totalRows.int, true)

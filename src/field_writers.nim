@@ -101,6 +101,7 @@ proc writeScalarValue[kt: static DuckType, F](
 
 proc writeFieldValue*[kt: static DuckType, F](
     w: var Vector[kt], row: int, val: F) {.inline.} =
+  ## Writes one object field to `row`; `none` becomes `NULL`.
   when F is Option:
     if val.isSome:
       writeScalarValue(w, row, val.get)

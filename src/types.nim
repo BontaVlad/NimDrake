@@ -85,8 +85,8 @@ const
   }
   DuckFloatKind* = {DuckType.Float, DuckType.Double} ## 32- and 64-bit floats.
   DuckStringKind* = {DuckType.Varchar, DuckType.Bit} ## Text-like kinds.
-  ## Raw byte blobs; `GEOMETRY` exposes its stored bytes (WKB) as a blob.
-  DuckBlobKind* = {DuckType.Blob, DuckType.Geometry}
+  DuckBlobKind* = {DuckType.Blob, DuckType.Geometry} ## Raw byte blobs;
+    ## `GEOMETRY` exposes its stored bytes (WKB) as a blob.
   DuckTemporalKind* = { ## Date/time kinds, including count `S`/`MS`/`NS` variants.
     DuckType.Timestamp, DuckType.TimestampS, DuckType.TimestampMs,
     DuckType.TimestampNs, DuckType.Date, DuckType.Time, DuckType.TimeNs,

@@ -46,9 +46,9 @@ type
     ## `seq[T]`. Create one with `toSeqSource`.
     data: seq[T]
 
-  RangeFillFn* = proc(chunk: duckdb_data_chunk, first, last: int): int
-    {.closure, gcsafe.} ## Writes rows `first ..< last` of a source into
-    ## `chunk` (starting at chunk row 0) and returns the row count written.
+  RangeFillFn* = proc(chunk: duckdb_data_chunk, first, last: int): int {.closure, gcsafe.} ## Writes
+    ## rows `first ..< last` of a source into `chunk` (starting at chunk row 0)
+    ## and returns the row count written.
 
 proc validateSeqFieldValue[F](val: F) {.inline.} =
   ## Rejects an uninitialized `DateTime`/`Timestamp` field (or `some` of one)
