@@ -61,7 +61,7 @@ import std/[tables, math, times, strformat, macros, locks, options]
 import nint128
 import uuid4
 
-import /[ffi, types, codec]
+import /[ffi, types, codec, exceptions]
 import /compatibility/decimal_compat
 import /tools/wrench
 
@@ -301,12 +301,22 @@ proc newColumn*(name: string, ltype: LogicalType, idx = 0): Column =
              cast[DuckType](duckdb_enum_internal_type(ltype.handle))
            else: DuckType.Invalid)
 
+proc nextChunk*(raw: duckdb_result): duckdb_data_chunk =
+  ## Fetches the next chunk of `raw`, or nil at the end of the result. DuckDB
+  ## also returns nil when the query fails while running, so the result's error
+  ## is checked here: raises `OperationError` instead of ending early.
+  result = duckdb_fetch_chunk(raw)
+  if result == nil:
+    let msg = duckdb_result_error(raw.addr)
+    if msg != nil and msg[0] != '\0':
+      raise newException(OperationError, "fetch chunk: " & $msg)
+
 proc drainInto(q: var QResult[Materialized], raw: duckdb_result) =
   ## Fetches and stores every chunk of `raw` into `q`. Does not destroy `raw`
   ## — the caller owns the handle and destroys it (a copy here would leave the
   ## caller's `internal_data` dangling).
   while true:
-    let chunkH = duckdb_fetch_chunk(raw)
+    let chunkH = nextChunk(raw)
     if chunkH == nil: break
     let c = newDataChunk(chunkH, q.meta)
     q.chunks.add(c)
@@ -317,8 +327,10 @@ proc newQResult*(_: typedesc[QResult[Materialized]], raw: duckdb_result): QResul
   ## the DuckDB result handle. Use `execute` / `executeMaterialized` instead.
   result.meta = newChunkMeta(raw)
   result.rowsChanged = duckdb_rows_changed(raw.addr).int
-  drainInto(result, raw)
-  duckdb_destroy_result(raw.addr)
+  try:
+    drainInto(result, raw)
+  finally:
+    duckdb_destroy_result(raw.addr)
 
 proc newQResult*(_: typedesc[QResult[Streaming]], raw: duckdb_result): QResult[Streaming] =
   ## Wraps a streaming `raw` result; chunks are fetched lazily by `items`.
@@ -337,8 +349,13 @@ iterator items*(res: QResult[Streaming]): DataChunk =
   ## `duckdb_result` is released exactly once by `=destroy` on `res.handle`
   ## when `res` goes out of scope — this iterator does not destroy the handle
   ## itself, so early `break` is safe and there is no double-free risk.
+  ##
+  ## Raises `OperationError` if the query fails while it is being read; chunks
+  ## already yielded stay valid. The stream must be read to the end or
+  ## destroyed before `con` runs another query: DuckDB 2.x refuses the new
+  ## query, 1.x runs it and closes the stream, which then raises here.
   while true:
-    let raw = duckdb_fetch_chunk(res.handle.raw)
+    let raw = nextChunk(res.handle.raw)
     if raw == nil: break
     yield newDataChunk(raw, res.meta)
 
@@ -628,7 +645,8 @@ template nimOf*(kt: static DuckType): typedesc =
   elif kt in {DuckType.TimestampS, DuckType.TimestampMs, DuckType.TimestampNs,
               DuckType.Date}:
     DateTime
-  elif kt in {DuckType.Time, DuckType.TimeTz, DuckType.TimestampTz}:
+  elif kt in {DuckType.Time, DuckType.TimeTz, DuckType.TimestampTz,
+              DuckType.TimestampTzNs}:
     when kt == DuckType.Time: Time
     elif kt == DuckType.TimeTz: ZonedTime
     else: ZonedTime
@@ -649,7 +667,7 @@ template rawVectorTypeOf*(kt: static DuckType): typedesc =
     duckdb_string_t
   elif kt in {DuckType.Timestamp, DuckType.TimestampS, DuckType.TimestampMs,
               DuckType.TimestampNs, DuckType.Time, DuckType.TimeTz,
-              DuckType.TimestampTz}:
+              DuckType.TimestampTz, DuckType.TimestampTzNs}:
     int64
   elif kt == DuckType.Date:
     int32
@@ -822,6 +840,8 @@ proc readAt*[kt: static DuckType](v: ptr Vector[kt], i: int): nimOf(kt) {.inline
     fromDuckTimeTz(cast[ptr UncheckedArray[int64]](v[].data)[i])
   elif kt == DuckType.TimestampTz:
     fromDuckTimestampTz(cast[ptr UncheckedArray[int64]](v[].data)[i])
+  elif kt == DuckType.TimestampTzNs:
+    fromDuckTimestampTzNs(cast[ptr UncheckedArray[int64]](v[].data)[i])
   elif kt == DuckType.HugeInt:
     fromHugeInt(cast[ptr UncheckedArray[duckdb_hugeint]](v[].data)[i])
   elif kt == DuckType.UHugeInt:
@@ -887,6 +907,8 @@ proc `[]=`*[kt: static DuckType](v: var Vector[kt], i: int, val: nimOf(kt)) {.in
     cast[ptr UncheckedArray[int64]](v.data)[i] = toDuckTimeTz(val)
   elif kt == DuckType.TimestampTz:
     cast[ptr UncheckedArray[int64]](v.data)[i] = toDuckTimestampTz(val)
+  elif kt == DuckType.TimestampTzNs:
+    cast[ptr UncheckedArray[int64]](v.data)[i] = toDuckTimestampTzNs(val)
   elif kt == DuckType.Decimal:
     let huge = toHugeInt(toDuckDecimal(val, v.width, v.scale))
     # `huge.lower` is the low 64 bits of the (sign-extended) unscaled value;

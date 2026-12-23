@@ -30,6 +30,7 @@ nbText: """
 | `DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` | `DateTime` | read as UTC; a date is midnight UTC |
 | `TIME` | `Time` | |
 | `TIMETZ`, `TIMESTAMPTZ` | `ZonedTime` | |
+| `TIMESTAMPTZ_NS` | `ZonedTime` | DuckDB 2.x only; keeps nanoseconds |
 | `INTERVAL` | `TimeInterval` | |
 | `ENUM` | Nim `enum` via `rows(T)` | raw index is `uint` via `bindAs(DuckType.Enum)` |
 | `LIST`, `STRUCT`, `MAP`, `ARRAY`, `UNION` | `seq`, object, table, ... | see [Lists, Structs and Maps](complex_types.html) |

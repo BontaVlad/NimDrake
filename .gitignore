@@ -49,6 +49,7 @@ src/include/duckdb.dll
 src/include/duckdb.h
 src/include/libduckdb.lib
 src/include/duckdb_static.lib
+src/include/duckdb.version
 nimble.develop
 nimble.paths
 nimbledeps

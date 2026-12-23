@@ -34,7 +34,7 @@ const TableScanSupportedKinds* = { ## `DuckType` kinds a registered source may
   DuckType.HugeInt, DuckType.Varchar, DuckType.Blob, DuckType.Decimal,
   DuckType.TimestampS, DuckType.TimestampMs, DuckType.TimestampNs,
   DuckType.Enum, DuckType.UUID, DuckType.Bit, DuckType.TimeTz,
-  DuckType.TimestampTz, DuckType.UHugeInt,
+  DuckType.TimestampTz, DuckType.TimestampTzNs, DuckType.UHugeInt,
 }
 
 # ---------------------------------------------------------------------------

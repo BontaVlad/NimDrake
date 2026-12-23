@@ -218,6 +218,13 @@ proc fromDuckTimestampTz*(raw: int64): ZonedTime {.inline.} =
   let us = floorMod(raw, 1_000_000)
   ZonedTime(time: initTime(s, us * 1_000), utcOffset: 0, isDst: false)
 
+proc fromDuckTimestampTzNs*(raw: int64): ZonedTime {.inline.} =
+  ## Decodes a DuckDB `TIMESTAMPTZ_NS`: nanoseconds since epoch in UTC.
+  ## `utcOffset` is always 0 on read, as for `TIMESTAMPTZ`.
+  let s = floorDiv(raw, 1_000_000_000)
+  let ns = floorMod(raw, 1_000_000_000)
+  ZonedTime(time: initTime(s, ns), utcOffset: 0, isDst: false)
+
 proc fromDuckUuid*(raw: duckdb_hugeint): Uuid {.inline.} =
   ## Decodes a DuckDB `UUID` (stored as a big-endian 128-bit int). DuckDB
   ## flips bit 63 of the upper half so `ORDER BY uuid` matches
@@ -334,6 +341,23 @@ proc toDuckTimestampTz*(val: ZonedTime): int64 {.inline.} =
   ## display metadata and is not applied; convert a wall-clock time to an
   ## instant first if needed.
   val.time.toUnix * 1_000_000 + (val.time.nanosecond div 1_000)
+
+proc toDuckTimestampTzNs*(val: ZonedTime): int64 {.inline.} =
+  ## Encodes the instant `val.time` as a DuckDB `TIMESTAMPTZ_NS`. `utcOffset`
+  ## is not applied, as for `TIMESTAMPTZ`. Raises `ValueError` outside the
+  ## years 1677 to 2262, which is all that 64-bit nanoseconds can hold.
+  const Billion = 1_000_000_000'i64
+  var s = val.time.toUnix
+  var ns = val.time.nanosecond.int64
+  if s < 0: # count from the next second, so the lowest value does not overflow
+    inc s
+    ns -= Billion
+  const (maxS, maxNs) = (high(int64) div Billion, high(int64) mod Billion)
+  if s > maxS or s < -maxS or (s == maxS and ns > maxNs) or
+      (s == -maxS and ns < -maxNs):
+    raise newException(ValueError,
+      "time is out of range for TIMESTAMPTZ_NS (years 1677 to 2262)")
+  s * Billion + ns
 
 proc toDuckUuid*(val: Uuid): duckdb_hugeint {.inline.} =
   ## Encodes a `Uuid` as the DuckDB `UUID` int (big-endian with bit 63 of the

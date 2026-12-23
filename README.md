@@ -20,7 +20,7 @@ It provides high-level SQL execution and low-level typed access to DuckDB
 result chunks. Primitive columns can be read through zero-copy views over
 DuckDB's columnar buffers.
 
-- **Target versions:** DuckDB v1.5.4 and Nim `>= 2.0.0`
+- **Target versions:** DuckDB 1.5.4 (default) and 2.0.1, Nim `>= 2.0.0`
 - **License:** MIT
 - **Status:** pre-alpha; APIs and behavior can change
 
@@ -75,6 +75,15 @@ To vendor the library manually, run:
 ```bash
 just fetch-lib
 ```
+
+This installs DuckDB 1.5.4. To use DuckDB 2.x, set `DUCKDB_VERSION`:
+
+```bash
+DUCKDB_VERSION=2.0.1 just fetch-lib
+```
+
+DuckDB 1.x cannot open database files created by DuckDB 2.x. DuckDB 2.x can
+read and write files created by 1.x.
 
 ### Optional Arrow support
 
@@ -165,6 +174,11 @@ for chunk in con.executeStreaming(stmt):
 
 echo count
 ```
+
+If the query fails while it is being read, the loop raises `OperationError`.
+Read the stream to the end, or let it go out of scope, before you run another
+query on the same connection. DuckDB 2.x refuses the second query; 1.x runs it
+and closes the stream, and the next read from the stream raises.
 
 ### Prepared statements
 

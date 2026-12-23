@@ -2,9 +2,18 @@ import unittest2
 
 when defined(features.nimdrake.arrow):
   import narrow
-  import ../../src/[database, query, arrow]
+  import ../../src/[database, query, arrow, exceptions]
 
   suite "QResult — Arrow toArrowStream":
+    test "an error in the middle of a stream raises instead of ending early":
+      let conn = newDatabase().connect()
+      var qrs = conn.executeStreaming(conn.newStatement("""
+        SELECT CASE WHEN i = 500000 THEN error('boom')::BIGINT ELSE i END AS i
+        FROM range(1000000) t(i)"""))
+      expect exceptions.OperationError:
+        for batch in toArrowStream(qrs):
+          discard batch.nRows
+
     test "basic streaming converts int column correctly":
       let conn = newDatabase().connect()
       var stmt = conn.newStatement(

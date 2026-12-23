@@ -165,7 +165,8 @@ proc toJsonValue(v: NimValue): JsonNode =
     result = newJObject()
     result[v.memberName] = toJsonValue(v.memberVal[])
   of nvEnum, nvUUID, nvTimestamp, nvTimestampS, nvTimestampMs, nvTimestampNs,
-      nvDate, nvTime, nvTimeTz, nvTimestampTz, nvInterval, nvDecimal, nvBlob:
+      nvDate, nvTime, nvTimeTz, nvTimestampTz, nvTimestampTzNs, nvInterval,
+      nvDecimal, nvBlob:
     result = newJString($v)
 
 proc toJson*(q: QResult[Materialized]): JsonNode =

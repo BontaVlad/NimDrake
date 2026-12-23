@@ -41,8 +41,18 @@ In a NimDrake source checkout, download the pinned library with:
 just fetch-lib
 ```
 
-Do not copy an unrelated `libduckdb` into `src/include`. The checked-in C
-bindings match the DuckDB version in `nimdrake.nimble`.
+This installs DuckDB 1.5.4. The same bindings also work with DuckDB 2.0.1; set
+`DUCKDB_VERSION` to download it instead:
+
+```bash
+DUCKDB_VERSION=2.0.1 just fetch-lib
+```
+
+DuckDB 1.x cannot open database files created by DuckDB 2.x. DuckDB 2.x can
+read and write files created by 1.x.
+
+Do not copy any other `libduckdb` into `src/include`. The checked-in C
+bindings are tested with these two versions only.
 """
 
 nbText: """
