@@ -170,7 +170,7 @@ proc initComplexWriter(output: duckdb_vector): ComplexWriter =
   result.ltype = newLogicalType(duckdb_vector_get_column_type(output))
   result.tmp = duckdb_create_vector(result.ltype.handle, 1)
   result.sel = duckdb_create_selection_vector(1)
-  cast[ptr uint64](duckdb_selection_vector_get_data_ptr(result.sel))[] = 0
+  duckdb_selection_vector_get_data_ptr(result.sel)[] = 0
 
 proc setOutputNull(output: duckdb_vector, row: int) {.inline.} =
   duckdb_vector_ensure_validity_writable(output)
