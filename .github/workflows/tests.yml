@@ -120,32 +120,19 @@ jobs:
           path: .ccache
           key: ${{ steps.ccache.outputs.key }}
 
+      # A crash prints nothing here, because -d:noSignalHandler turns off Nim's
+      # stack trace. Build the failed tests again with the trace on.
       - name: Diagnose (Windows)
         if: failure() && runner.os == 'Windows'
         shell: msys2 {0}
         run: |
-          set -x
-          echo "=== PATH ==="
-          echo "$PATH"
-          echo "=== duckdb.dll on disk ==="
-          ls -la /mingw64/bin/duckdb.dll 2>&1 || true
-          ls -la /mingw64/lib/libduckdb.lib 2>&1 || true
-          echo "=== nim / gcc ==="
-          nim -v | head -2
-          which gcc
-          echo "=== compile one test (no -r) ==="
-          mkdir -p nimcache/tests/test_aggregate_functions
-          nim c --verbosity:0 --hints:off --mm:orc --excessiveStackTrace:on \
-            -d:debug -d:nimDebugDlOpen --opt:none --debuginfo:on --debugger:native \
-            -d:useMalloc -d:noSignalHandler --passC:-O0 --passC:-g3 \
-            -o:nimcache/tests/test_aggregate_functions/test_aggregate_functions.exe \
-            tests/test_aggregate_functions.nim
-          echo "compile exit=$?"
-          echo "=== DLL dependencies of exe ==="
-          objdump -p nimcache/tests/test_aggregate_functions/test_aggregate_functions.exe | grep "DLL Name"
-          echo "=== run exe directly ==="
-          ./nimcache/tests/test_aggregate_functions/test_aggregate_functions.exe
-          echo "run exit=$?"
+          export PATH="$CCACHE_BIN:$PATH"
+          grep -l . nimcache/tests/*/*.failed 2>/dev/null | while read -r f; do
+            t="$(basename "$f" .failed)"
+            echo "=== $t ==="
+            nim c -r --hints:off --warnings:off --debuginfo:on -d:useMalloc \
+              "tests/$t.nim" </dev/null || echo "exit=$?"
+          done
 
   # Install the package from the checkout and use it from a project outside the
   # repository. Catches packaging mistakes (missing files, link flags, rpaths).
@@ -226,11 +213,10 @@ jobs:
           ./consumer.exe
 
   # narrow (Arrow GLib bindings) is an optional feature, so the main matrix
-  # never builds it. Homebrew ships a current apache-arrow-glib, while on
-  # Ubuntu narrow's own CI has to build GLib 2.86 from source, so macOS is
-  # the cheap place to run these.
+  # never builds it. It runs on Ubuntu 26.04, the first with the GLib 2.86 that
+  # narrow needs: those runners start sooner and are faster than macOS.
   arrow:
-    runs-on: macos-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -250,10 +236,7 @@ jobs:
         uses: extractions/setup-just@v2
 
       - name: Install Arrow GLib
-        run: |
-          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
-          brew install apache-arrow-glib pkg-config
-          echo "PKG_CONFIG_PATH=$(brew --prefix libffi)/lib/pkgconfig" >> "$GITHUB_ENV"
+        uses: ./.github/actions/install-arrow
 
       - name: Install DuckDB
         uses: ./.github/actions/install-duckdb
@@ -273,9 +256,6 @@ jobs:
         uses: ./.github/actions/setup-ccache
         with:
           variant: ${{ matrix.duckdb }}
-
-      - name: Arrow versions
-        run: pkg-config --modversion arrow-glib arrow-dataset-glib parquet-glib
 
       - name: Test (arrow)
         run: just test 4 --features=arrow --durations=all
@@ -309,6 +289,10 @@ jobs:
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           nim-version: '2.2.6'
+
+      # The Nimble of this Nim does not know the `dev` feature.
+      - name: Install unittest2
+        run: nimble install -y --useSystemNim "unittest2@>= 0.3.0 & < 1.0.0"
 
       - name: Test
         run: |

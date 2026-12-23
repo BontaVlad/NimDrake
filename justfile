@@ -42,7 +42,7 @@ test cores="1" features="" durations="":
 
     # One output tree per mm/mode so configurations never share binaries or caches.
     OUT="nimcache/tests/{{mm}}-{{mode}}"; mkdir -p "$OUT"
-    rm -f "$OUT"/*.duration "$OUT/durations.sorted"
+    rm -f "$OUT"/*.duration "$OUT"/*.failed "$OUT/durations.sorted"
     FLAG=""
     if [[ "{{features}}" == "arrow" ]]; then
         FLAG="-d:features.nimdrake.arrow"
@@ -83,7 +83,7 @@ test cores="1" features="" durations="":
             -o:"$OUT/$n/$n$EXEEXT" "$f" || rc=$?
         end=$(date +%s.%N)
         awk -v s="$start" -v e="$end" -v n="$n" 'BEGIN{printf "%.3f\t%s\n", e-s, n}' > "$OUT/$n.duration"
-        [[ $rc -eq 0 ]] || echo "FAILED: $f (exit $rc)" >&2
+        [[ $rc -eq 0 ]] || echo "FAILED: $f (exit $rc)" | tee "$OUT/$n.failed" >&2
         return $rc
     }
     export -f run

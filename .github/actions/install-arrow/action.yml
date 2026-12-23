@@ -1,0 +1,21 @@
+name: 'Install Arrow GLib'
+description: >-
+  Install Arrow, Parquet and Arrow Dataset GLib from the Apache repository.
+  Needs an ubuntu-26.04 runner: narrow needs GLib 2.86, and 24.04 has 2.80.
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install Arrow GLib
+      shell: bash
+      run: |
+        set -euo pipefail
+        . /etc/os-release
+        deb="$RUNNER_TEMP/apache-arrow-apt-source.deb"
+        curl -fsSL --retry 3 -o "$deb" \
+          "https://packages.apache.org/artifactory/arrow/ubuntu/apache-arrow-apt-source-latest-$VERSION_CODENAME.deb"
+        sudo apt-get install -y -q "$deb"
+        sudo apt-get update -q
+        sudo apt-get install -y -q --no-install-recommends pkg-config \
+          libarrow-glib-dev libarrow-dataset-glib-dev libparquet-glib-dev
+        pkg-config --modversion glib-2.0 arrow-glib arrow-dataset-glib parquet-glib

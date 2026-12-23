@@ -56,8 +56,9 @@ proc destroyBox[S: ref](p: pointer) {.cdecl.} =
   registerForeignThread()
   try:
     if p != nil:
-      deinitLock(cast[ptr CopyToBox[S]](p)[].lock)
-      `=destroy`(cast[CopyToBox[S]](p))
+      let box = cast[CopyToBox[S]](p)
+      deinitLock(box.lock)
+      GC_unref(box)
   except Exception:
     discard  # destroy callback has no error channel
 
