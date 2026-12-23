@@ -1,12 +1,17 @@
 ## Regression tests for atomic `appendRows`: duplicate-key failures roll back
 ## all rows and every overload composes with an open `con.transaction`.
 import unittest2
-import std/options
+import std/[options, times]
 import ../src/nimdrake
 
 type
   Row = object
     k: int64
+
+  StampRow = object
+    id: int64
+    stamp: DateTime
+    tags: seq[int64]
 
 proc rowCount(con: Connection, table: string): int64 =
   con.execute("SELECT count(*)::BIGINT FROM " & table).scalar(DuckType.BigInt)
@@ -163,3 +168,31 @@ suite "appendRows inside caller transaction":
     con.transaction:
       con.appendRows("tx_append", @[Row(k: 5'i64)])
     check con.rowCount("tx_append") == 1
+
+  test "small appends that fail leave zero rows":
+    let con = setup("append_small")
+    expect OperationError:
+      con.appendRows("append_small", @[Row(k: 1), Row(k: 2), Row(k: 1)])
+    check con.rowCount("append_small") == 0
+    expect OperationError:
+      con.appendRows("append_small", @[@[1'i64], @[1'i64]])
+    check con.rowCount("append_small") == 0
+
+    # The second row fails half-way, after its first column was written.
+    con.execute("CREATE TABLE stamps (id BIGINT, stamp TIMESTAMP, tags BIGINT[])")
+    let good = StampRow(id: 1, stamp: dateTime(2024, mJan, 1, zone = utc()))
+    expect ValueError:
+      con.appendRows("stamps", @[good, StampRow(id: 2)])
+    check con.rowCount("stamps") == 0
+    con.appendRows("stamps", @[good])
+    check con.rowCount("stamps") == 1
+
+  test "a failure at the buffer size leaves zero rows":
+    let con = setup("append_edge")
+    for total in [2047, 2048, 2049]:
+      var rows = newSeq[Row](total)
+      for i in 0 ..< total - 1:
+        rows[i] = Row(k: int64(i))
+      expect OperationError:
+        con.appendRows("append_edge", rows)
+      check con.rowCount("append_edge") == 0

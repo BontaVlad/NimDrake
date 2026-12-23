@@ -1306,12 +1306,17 @@ proc transactionActive*(con: Connection): bool =
     # An aborted transaction rejects even this read; leave rollback to caller.
     result = true
 
-template atomicAppend(con: Connection, appender: var Appender, body: untyped) =
+template atomicAppend(con: Connection, appender: var Appender,
+    singleFlush: bool, body: untyped) =
   ## Runs `body` atomically: starts a transaction when `con` has none open and
   ## commits on success, rolling back (after clearing `appender`) on failure.
   ## Inside an existing transaction it runs `body` and leaves commit/rollback
   ## to the caller.
-  if transactionActive(con):
+  ##
+  ## `singleFlush` says that all rows fit in the appender's buffer. DuckDB then
+  ## writes them in one atomic step when the appender closes, so no transaction
+  ## is needed, which makes small appends much cheaper.
+  if singleFlush or transactionActive(con):
     try:
       body
     except Exception:
@@ -1358,7 +1363,7 @@ proc appendRows*[T: Values](con: Connection, table: string, ent: openArray[T]) =
   ## `ValueError` before any row is appended. Tuple rows (named or anonymous)
   ## are matched positionally.
   var appender = Appender(nil)
-  con.atomicAppend(appender):
+  con.atomicAppend(appender, singleFlush = ent.len < VECTOR_SIZE):
     appender = newAppender(con, table)
     let plan = prepareAppendPlan[T](con, table, appender)
     if plan.bulk:
@@ -1385,7 +1390,7 @@ proc appendRows*[T: Values](
   ## extra fields raise `ValueError` (the plan is validated before the first
   ## row is consumed), and tuples are positional.
   var appender = Appender(nil)
-  con.atomicAppend(appender):
+  con.atomicAppend(appender, singleFlush = false):
     appender = newAppender(con, table)
     let plan = prepareAppendPlan[T](con, table, appender)
     if plan.bulk:
@@ -1414,7 +1419,7 @@ proc appendRows*[T: Values](
   ## extra fields raise `ValueError` (the plan is validated before the callback
   ## runs), and tuples are positional.
   var appender = Appender(nil)
-  con.atomicAppend(appender):
+  con.atomicAppend(appender, singleFlush = false):
     appender = newAppender(con, table)
     let plan = prepareAppendPlan[T](con, table, appender)
     if plan.bulk:
@@ -1433,7 +1438,7 @@ proc appendRows*[T](con: Connection, table: string, ent: seq[seq[T]]) =
   ## appender boundary once per chunk instead of once per cell. Variable-width
   ## values still require DuckDB to copy their bytes into owned storage.
   var appender = Appender(nil)
-  con.atomicAppend(appender):
+  con.atomicAppend(appender, singleFlush = ent.len < VECTOR_SIZE):
     appender = newAppender(con, table)
     let targetColumns = duckdb_appender_column_count(appender).int
     if ent.len == 0:
@@ -1466,7 +1471,7 @@ proc appendRows*[T](con: Connection, table: string, ent: seq[seq[T]]) =
 proc appendRows*[T](con: Connection, table: string, ent: seq[seq[Option[T]]]) =
   ## Appends a sequence of sequences of ``Options[T]`` to a specified table in a DuckDB database.
   var appender = Appender(nil)
-  con.atomicAppend(appender):
+  con.atomicAppend(appender, singleFlush = ent.len < VECTOR_SIZE):
     appender = newAppender(con, table)
     for row in ent:
       for val in row:
@@ -1480,7 +1485,7 @@ proc appendNimValueRows(
 ) =
   ## Shared schema-driven implementation for dynamic row producers.
   var appender = Appender(nil)
-  con.atomicAppend(appender):
+  con.atomicAppend(appender, singleFlush = false):
     appender = newAppender(con, table)
     var targetTypes: seq[LogicalType]
     for column in appender.columns:
