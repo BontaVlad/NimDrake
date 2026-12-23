@@ -40,6 +40,7 @@ jobs:
 
       - name: Install Arrow GLib and PCRE
         run: |
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
           brew install apache-arrow-glib pkg-config pcre
           echo "PKG_CONFIG_PATH=$(brew --prefix libffi)/lib/pkgconfig" >> "$GITHUB_ENV"
           # nimib loads libpcre at runtime; Homebrew's lib dir is not on the
@@ -48,13 +49,15 @@ jobs:
 
       - name: Install DuckDB
         uses: ./.github/actions/install-duckdb
-        with:
-          cache-suffix: docs
 
       - name: Setup Nim
         uses: ./.github/actions/setup-nim
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup ccache
+        id: ccache
+        uses: ./.github/actions/setup-ccache
 
       - name: Install cookbook dependencies
         run: |
@@ -66,6 +69,13 @@ jobs:
 
       - name: Build cookbook with Arrow (runs every snippet)
         run: just cookbook-arrow
+
+      - name: Save ccache
+        if: ${{ !cancelled() && steps.ccache.outputs.key != '' && steps.ccache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.ccache.outputs.key }}
 
       - name: Generate API docs
         run: |

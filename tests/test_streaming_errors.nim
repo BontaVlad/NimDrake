@@ -15,6 +15,9 @@ proc countRows(q: QResult[Streaming]): int =
 suite "Streaming: errors while fetching":
   test "iterating raises instead of ending early":
     let con = newDatabase().connect()
+    # With several threads DuckDB now and then reports "Interrupted!" from a
+    # thread it stopped, instead of the error that made it stop.
+    con.execute("SET threads = 1")
     var msg = ""
     try:
       discard con.executeStreaming(con.newStatement(FailsMidStream)).countRows

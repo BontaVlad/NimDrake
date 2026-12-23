@@ -73,6 +73,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Writing `BIT` values uses DuckDB's storage format; an empty or malformed bit
   string raises `ValueError`.
 - `duckDecimal`, `sqlName` and `sqlDefault` field pragmas work on Nim 2.2.
+- `DecimalType` works on ARM, including Apple Silicon, instead of raising.
+- Installing on Windows from an MSYS2 shell downloads DuckDB correctly, and a
+  failed download prints its cause.
 - `sqlName` is respected when a struct value is read into an object.
 - Tensor registration works again, including for slices and transposed tensors.
 - Asserts and test failures now fail the build; NULL string and blob cells

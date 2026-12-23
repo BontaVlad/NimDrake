@@ -6,10 +6,6 @@ inputs:
     description: 'DuckDB version to install (1.5.4 or 2.0.1)'
     required: false
     default: '1.5.4'
-  cache-suffix:
-    description: 'Suffix for cache keys so tests/docs use distinct entries'
-    required: false
-    default: 'default'
   msys2-shell:
     description: 'Use the msys2 shell for commands (Windows only)'
     required: false
@@ -24,9 +20,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: src/include
-        key: Linux-duckdb-v${{ inputs.version }}-${{ inputs.cache-suffix }}-${{ hashFiles('justfile') }}
-        restore-keys: |
-          Linux-duckdb-v${{ inputs.version }}-
+        key: Linux-duckdb-v${{ inputs.version }}
 
     - name: Cache DuckDB (macOS — extracted zip)
       if: runner.os == 'macOS'
@@ -34,9 +28,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: .duckdb-cache
-        key: macOs-duckdb-v${{ inputs.version }}-${{ inputs.cache-suffix }}
-        restore-keys: |
-          macOs-duckdb-v${{ inputs.version }}-
+        key: macOs-duckdb-v${{ inputs.version }}
 
     - name: Cache DuckDB (Windows — extracted zip)
       if: runner.os == 'Windows'
@@ -44,9 +36,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: .duckdb-cache
-        key: Windows-duckdb-v${{ inputs.version }}-${{ inputs.cache-suffix }}
-        restore-keys: |
-          Windows-duckdb-v${{ inputs.version }}-
+        key: Windows-duckdb-v${{ inputs.version }}
 
     - name: Vendor DuckDB (Linux)
       if: steps.cache-duckdb-linux.outputs.cache-hit != 'true' && runner.os == 'Linux'

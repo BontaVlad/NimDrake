@@ -63,6 +63,7 @@ jobs:
           path-type: inherit
           install: >-
             mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-ccache
             mingw-w64-x86_64-pkg-config
             mingw-w64-x86_64-git
             unzip
@@ -70,7 +71,6 @@ jobs:
       - name: Install DuckDB
         uses: ./.github/actions/install-duckdb
         with:
-          cache-suffix: tests
           version: ${{ matrix.duckdb }}
           msys2-shell: ${{ runner.os == 'Windows' }}
 
@@ -78,6 +78,13 @@ jobs:
         uses: ./.github/actions/setup-nim
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+          msys2-shell: ${{ runner.os == 'Windows' }}
+
+      - name: Setup ccache
+        id: ccache
+        uses: ./.github/actions/setup-ccache
+        with:
+          variant: ${{ matrix.duckdb }}
           msys2-shell: ${{ runner.os == 'Windows' }}
 
       - name: Test
@@ -91,8 +98,30 @@ jobs:
         if: runner.os != 'Windows'
         run: just --set mode release test 4 --durations=all
 
-      - name: Diagnose (Windows)
+      - name: Test (Windows)
         if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          export PATH="$CCACHE_BIN:$PATH"
+          just --set asan 0 --set leaks false test 4 --durations=all
+
+      - name: Test (release, Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          export PATH="$CCACHE_BIN:$PATH"
+          just --set mode release test 4 --durations=all
+          ccache -s
+
+      - name: Save ccache
+        if: ${{ !cancelled() && steps.ccache.outputs.key != '' && steps.ccache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.ccache.outputs.key }}
+
+      - name: Diagnose (Windows)
+        if: failure() && runner.os == 'Windows'
         shell: msys2 {0}
         run: |
           set -x
@@ -117,16 +146,6 @@ jobs:
           echo "=== run exe directly ==="
           ./nimcache/tests/test_aggregate_functions/test_aggregate_functions.exe
           echo "run exit=$?"
-
-      - name: Test (Windows)
-        if: runner.os == 'Windows'
-        shell: msys2 {0}
-        run: just --set asan 0 --set leaks false test 4 --durations=all
-
-      - name: Test (release, Windows)
-        if: runner.os == 'Windows'
-        shell: msys2 {0}
-        run: just --set mode release test 4 --durations=all
 
   # Install the package from the checkout and use it from a project outside the
   # repository. Catches packaging mistakes (missing files, link flags, rpaths).
@@ -163,7 +182,6 @@ jobs:
       - name: Install DuckDB
         uses: ./.github/actions/install-duckdb
         with:
-          cache-suffix: consumer
           msys2-shell: ${{ runner.os == 'Windows' }}
 
       - name: Setup Nim
@@ -233,13 +251,13 @@ jobs:
 
       - name: Install Arrow GLib
         run: |
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
           brew install apache-arrow-glib pkg-config
           echo "PKG_CONFIG_PATH=$(brew --prefix libffi)/lib/pkgconfig" >> "$GITHUB_ENV"
 
       - name: Install DuckDB
         uses: ./.github/actions/install-duckdb
         with:
-          cache-suffix: arrow
           version: ${{ matrix.duckdb }}
 
       - name: Setup Nim
@@ -250,6 +268,12 @@ jobs:
       - name: Install narrow
         run: nimble install -y --useSystemNim --parser:declarative --features:arrow
 
+      - name: Setup ccache
+        id: ccache
+        uses: ./.github/actions/setup-ccache
+        with:
+          variant: ${{ matrix.duckdb }}
+
       - name: Arrow versions
         run: pkg-config --modversion arrow-glib arrow-dataset-glib parquet-glib
 
@@ -258,6 +282,13 @@ jobs:
 
       - name: Test (arrow, release)
         run: just --set mode release test 4 --features=arrow --durations=all
+
+      - name: Save ccache
+        if: ${{ !cancelled() && steps.ccache.outputs.key != '' && steps.ccache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.ccache.outputs.key }}
 
   # The oldest Nim that nimdrake.nimble allows: build and run a few central
   # tests, so the lower bound stays true.
@@ -272,8 +303,6 @@ jobs:
 
       - name: Install DuckDB
         uses: ./.github/actions/install-duckdb
-        with:
-          cache-suffix: oldest-nim
 
       - name: Setup Nim
         uses: ./.github/actions/setup-nim
@@ -304,8 +333,6 @@ jobs:
 
       - name: Install DuckDB
         uses: ./.github/actions/install-duckdb
-        with:
-          cache-suffix: tensor
 
       - name: Setup Nim
         uses: ./.github/actions/setup-nim

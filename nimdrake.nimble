@@ -131,66 +131,64 @@ proc fetchLib() =
     if fileExists(versionPath) and readFile(versionPath).strip() == version:
       return
 
-  let tempDir = getTempDir() / "nimdrake-duckdb"
-  let archivePath = tempDir / asset
-  let extractDir = tempDir / "extract"
+  # Next to the target, so every tool agrees on the path. An MSYS2 shell and
+  # Windows itself disagree on where the temporary directory is.
+  let downloadDir = getCurrentDir() / includeDir / "download"
+  let archivePath = downloadDir / asset
   let url = "https://github.com/duckdb/duckdb/releases/download/v" &
     version & "/" & asset
 
-  try:
-    rmDir(tempDir)
-    mkDir(extractDir)
-    exec "curl -fL --retry 3 --retry-all-errors --retry-delay 2 -o " &
-      quoteShell(archivePath) & " " & quoteShell(url)
-
-    if version == "1.5.4":
-      when defined(windows):
-        let psScript = "Expand-Archive -LiteralPath '" &
-          archivePath.replace("'", "''") & "' -DestinationPath '" &
-          extractDir.replace("'", "''") & "' -Force"
-        exec "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass " &
-          "-Command " & quoteShell(psScript)
-      else:
-        try:
-          exec "unzip -q -o " & quoteShell(archivePath) & " -d " &
-            quoteShell(extractDir)
-        except OSError:
-          exec "bsdtar -xf " & quoteShell(archivePath) & " -C " &
-            quoteShell(extractDir)
-    else:
-      exec "tar -xzf " & quoteShell(archivePath) & " -C " &
-        quoteShell(extractDir)
-
-    let digestCommand =
-      when defined(windows):
-        let psScript = "(Get-FileHash -Algorithm SHA256 -LiteralPath '" &
-          archivePath.replace("'", "''") & "').Hash"
-        "powershell -NoProfile -NonInteractive -Command " &
-          quoteShell(psScript)
-      else:
-        "sha256sum " & quoteShell(archivePath) &
-          " 2>/dev/null || shasum -a 256 " & quoteShell(archivePath)
-    let (digestOutput, digestCode) = gorgeEx(digestCommand)
-    if digestCode != 0 or digestOutput.splitWhitespace().len == 0 or
-        digestOutput.splitWhitespace()[0].toLowerAscii != expectedSha256:
-      echo "DuckDB archive checksum verification failed for ", asset
+  # No try/finally: the Nim script VM crashes when cleanup in a `finally` runs
+  # after an exception, which hides the real error.
+  proc run(command: string) =
+    let (output, code) = gorgeEx(command)
+    if code != 0:
+      echo "Command failed (exit ", code, "): ", command
+      echo output
+      rmDir(downloadDir)
       quit(1)
 
+  rmDir(downloadDir)
+  mkDir(downloadDir)
+  echo "Downloading ", url
+  run "curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 -o " &
+    quoteShell(archivePath) & " " & quoteShell(url)
+
+  let digestCommand =
     when defined(windows):
-      exec "copy /Y " & quoteShell(extractDir / libraryName) & " " &
-        quoteShell(libraryPath)
-      exec "copy /Y " & quoteShell(extractDir / "duckdb.h") & " " &
-        quoteShell(headerPath)
-      exec "copy /Y " & quoteShell(extractDir / "duckdb.lib") & " " &
-        quoteShell(importPath)
+      "certutil -hashfile " & quoteShell(archivePath) & " SHA256"
     else:
-      exec "cp " & quoteShell(extractDir / libraryName) & " " &
-        quoteShell(libraryPath)
-      exec "cp " & quoteShell(extractDir / "duckdb.h") & " " &
-        quoteShell(headerPath)
-    writeFile(versionPath, version)
-  finally:
-    rmDir(tempDir)
+      "sha256sum " & quoteShell(archivePath) &
+        " 2>/dev/null || shasum -a 256 " & quoteShell(archivePath)
+  let digestOutput = gorgeEx(digestCommand).output
+  if expectedSha256 notin digestOutput.toLowerAscii:
+    echo "DuckDB archive checksum verification failed for ", asset
+    echo digestOutput
+    rmDir(downloadDir)
+    quit(1)
+
+  when defined(windows):
+    # Windows ships bsdtar, which also reads zip. Another tar on PATH (Git,
+    # MSYS2) reads "C:" in a path as a host name.
+    run quoteShell(getEnv("SystemRoot") / "System32" / "tar.exe") & " -xf " &
+      quoteShell(archivePath) & " -C " & quoteShell(downloadDir)
+  elif defined(macosx):
+    run "tar -xf " & quoteShell(archivePath) & " -C " & quoteShell(downloadDir)
+  else:
+    if version == "1.5.4":
+      run "unzip -q -o " & quoteShell(archivePath) & " -d " &
+        quoteShell(downloadDir) & " || bsdtar -xf " & quoteShell(archivePath) &
+        " -C " & quoteShell(downloadDir)
+    else:
+      run "tar -xzf " & quoteShell(archivePath) & " -C " &
+        quoteShell(downloadDir)
+
+  cpFile(downloadDir / libraryName, libraryPath)
+  cpFile(downloadDir / "duckdb.h", headerPath)
+  when defined(windows):
+    cpFile(downloadDir / "duckdb.lib", importPath)
+  writeFile(versionPath, version)
+  rmDir(downloadDir)
 
 task fetchLib, "Download the DuckDB native library for this platform":
   fetchLib()
