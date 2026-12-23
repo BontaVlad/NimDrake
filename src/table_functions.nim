@@ -120,13 +120,19 @@ proc releaseRef[T: ref](p: pointer) {.cdecl.} =
   ## DuckDB entry point: drops the reference moved in by the `ref` overloads of
   ## `setBindData` / `setInitData`.
   registerForeignThread()
-  `=destroy`(cast[T](p))
+  try:
+    `=destroy`(cast[T](p))
+  except Exception:
+    discard  # destroy callback has no error channel
 
 proc releaseBox[T](p: pointer) {.cdecl.} =
   ## DuckDB entry point: destroys and frees a box made by `boxShared`.
   registerForeignThread()
   let box = cast[ptr T](p)
-  `=destroy`(box[])
+  try:
+    `=destroy`(box[])
+  except Exception:
+    discard  # destroy callback has no error channel
   deallocShared(box)
 
 proc boxShared[T](data: sink T): ptr T =
@@ -223,32 +229,47 @@ proc setError*(info: FunctionInfo, msg: string) =
 
 proc destroyExtraInfo(p: pointer) {.cdecl.} =
   registerForeignThread()
-  if p != nil:
-    GC_unref(cast[ref RootObj](p))
+  try:
+    if p != nil:
+      GC_unref(cast[ref RootObj](p))
+  except Exception:
+    discard  # destroy callback has no error channel
 
 proc tableBind(info: duckdb_bind_info) {.cdecl.} =
   registerForeignThread()
-  let tf = cast[ptr TableFunctionBase](duckdb_bind_get_extra_info(info))
-  if tf[].bindProc != nil:
-    tf[].bindProc(BindInfo(handle: info))
+  try:
+    let tf = cast[ptr TableFunctionBase](duckdb_bind_get_extra_info(info))
+    if tf[].bindProc != nil:
+      tf[].bindProc(BindInfo(handle: info))
+  except Exception as e:
+    duckdb_bind_set_error(info, callbackErrorMsg(e).cstring)
 
 proc tableInit(info: duckdb_init_info) {.cdecl.} =
   registerForeignThread()
-  let tf = cast[ptr TableFunctionBase](duckdb_init_get_extra_info(info))
-  if tf[].initProc != nil:
-    tf[].initProc(InitInfo(handle: info))
+  try:
+    let tf = cast[ptr TableFunctionBase](duckdb_init_get_extra_info(info))
+    if tf[].initProc != nil:
+      tf[].initProc(InitInfo(handle: info))
+  except Exception as e:
+    duckdb_init_set_error(info, callbackErrorMsg(e).cstring)
 
 proc tableLocalInit(info: duckdb_init_info) {.cdecl.} =
   registerForeignThread()
-  let tf = cast[ptr TableFunctionBase](duckdb_init_get_extra_info(info))
-  if tf[].initLocalProc != nil:
-    tf[].initLocalProc(InitInfo(handle: info))
+  try:
+    let tf = cast[ptr TableFunctionBase](duckdb_init_get_extra_info(info))
+    if tf[].initLocalProc != nil:
+      tf[].initLocalProc(InitInfo(handle: info))
+  except Exception as e:
+    duckdb_init_set_error(info, callbackErrorMsg(e).cstring)
 
 proc tableMain(info: duckdb_function_info, chunk: duckdb_data_chunk) {.cdecl.} =
   registerForeignThread()
-  let tf = cast[ptr TableFunctionBase](duckdb_function_get_extra_info(info))
-  if tf[].mainProc != nil:
-    tf[].mainProc(FunctionInfo(handle: info), chunk)
+  try:
+    let tf = cast[ptr TableFunctionBase](duckdb_function_get_extra_info(info))
+    if tf[].mainProc != nil:
+      tf[].mainProc(FunctionInfo(handle: info), chunk)
+  except Exception as e:
+    duckdb_function_set_error(info, callbackErrorMsg(e).cstring)
 
 # ---------------------------------------------------------------------------
 # Low-level table function construction
@@ -328,6 +349,11 @@ macro registerTableFunction*(con: typed, iterSym: typed,
   ##
   ## Raises a compile-time error if `iterSym` is not a non-generic `{.closure.}`
   ## iterator.
+  ##
+  ## Exception contract: an exception raised by the iterator (during bind, init
+  ## or row production) is reported through the matching DuckDB error callback
+  ## as `OperationError`. A `Defect` is reported as `<DefectName>: <msg>` when
+  ## built with `--panics:off` (the default); `--panics:on` still aborts.
   proc getter(nmt: string, val: NimNode): NimNode =
     case nmt
     of "bool": newCall(bindSym"duckdb_get_bool", val)
@@ -734,10 +760,11 @@ macro registerTableFunction*(con: typed, iterSym: typed,
     loopBody.add(newCall(ident"inc", countSym))
     let tryBody = newStmtList(whle)
     mainBody.add(nnkTryStmt.newTree(tryBody,
-      nnkExceptBranch.newTree(newStmtList(
+      nnkExceptBranch.newTree(bindSym"Exception", newStmtList(
         newCall(bindSym"duckdb_function_set_error",
           ident"info",
-          newDotExpr(newCall(ident"getCurrentExceptionMsg"),
+          newDotExpr(newCall(bindSym"callbackErrorMsg",
+            newCall(bindSym"getCurrentException")),
             ident"cstring"))))))
     mainBody.add(newCall(bindSym"duckdb_data_chunk_set_size",
       rawSym, nnkCall.newTree(ident"idx_t", countSym)))
@@ -803,9 +830,10 @@ macro registerTableFunction*(con: typed, iterSym: typed,
           nnkInfix.newTree(ident">=", posSyms[i], newLit 0), write)))
     directBody.add(newCall(ident"inc", countSym))
     mainBody.add(nnkTryStmt.newTree(whleDirect,
-      nnkExceptBranch.newTree(newStmtList(
+      nnkExceptBranch.newTree(bindSym"Exception", newStmtList(
         newCall(bindSym"duckdb_function_set_error", ident"info",
-          newDotExpr(newCall(ident"getCurrentExceptionMsg"),
+          newDotExpr(newCall(bindSym"callbackErrorMsg",
+            newCall(bindSym"getCurrentException")),
             ident"cstring"))))))
     mainBody.add(newCall(bindSym"duckdb_data_chunk_set_size", rawSym,
       nnkCall.newTree(ident"idx_t", countSym)))

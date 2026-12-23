@@ -29,3 +29,13 @@ template check*(state: DuckState, message: string, finalizer: untyped): untyped 
   if state:
     finalizer
     raise newException(OperationError, message)
+
+proc callbackErrorMsg*(e: ref Exception): string =
+  ## Formats a callback exception for DuckDB: Defects get their name prefixed
+  ## so the SQL error identifies them; `CatchableError` messages stay unchanged.
+  ## Defects are only catchable with `--panics:off` (the default); `--panics:on`
+  ## aborts the process instead.
+  if e of Defect:
+    $e.name & ": " & e.msg
+  else:
+    e.msg

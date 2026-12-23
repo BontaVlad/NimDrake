@@ -1,6 +1,6 @@
 import unittest2
 import std/strutils
-import ../src/[database, query, qresult, types, complex, display]
+import ../src/[database, query, qresult, types, nested, display]
 
 suite "Temporal — $ matches DuckDB VARCHAR":
   test "all temporal kinds format like DuckDB under UTC":

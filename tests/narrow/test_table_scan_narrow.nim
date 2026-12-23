@@ -3,7 +3,7 @@ import std/algorithm
 
 when defined(features.nimdrake.arrow):
   import narrow
-  import ../../src/[database, query, qresult, types, complex, arrow, table_scan, narrow_table_scan]
+  import ../../src/[database, query, qresult, types, nested, arrow, table_scan, narrow_table_scan]
 
   # The public interface is the `TableSource` concept: `newMaterialized` returns
   # a `QResult[Materialized]` that already satisfies it, so `conn.register(...)`

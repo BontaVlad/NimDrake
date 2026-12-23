@@ -32,6 +32,7 @@ import std/[options, strutils, tables, times]
 import ./qresult
 import ./types
 import ./field_pragmas
+import ./ddl
 import ./compatibility/decimal_compat
 
 template unwrapped[T](_: typedesc[Option[T]]): typedesc[T] = T
@@ -244,15 +245,23 @@ proc collect[T](view: ColumnView, plan: var DecodePlan, slot: int,
     var table = newSeq[int32](labels.len)
     for index, label in labels:
       block found:
-        for value in low(T)..high(T):
+        for value in enumValues[T]():
           if $value == label:
-            table[index] = ord(value).int32
+            table[index] = enumPosition(value).int32
             break found
         raise newException(ValueError,
           "DuckDB ENUM label '" & label & "' is not present in " & $T)
     plan.slots[slot] = view
     plan.enumBySlot[slot] = table
     slot + 1
+  elif T is ZonedTime:
+    case view.kind
+    of DuckType.TimeTz, DuckType.TimestampTz, DuckType.TimestampTzNs:
+      plan.slots[slot] = view
+      slot + 1
+    else:
+      raise newException(ValueError,
+        "cannot decode " & $view.kind & " as ZonedTime")
   elif T is DateTime:
     case view.kind
     of DuckType.Timestamp, DuckType.Date, DuckType.TimestampS,
@@ -440,7 +449,20 @@ proc decodeAt[T](destination: var T, plan: DecodePlan, slot: int,
     let table = plan.enumBySlot[slot]
     if raw < 0 or raw >= table.len:
       raise newException(ValueError, "ENUM index is outside its schema")
-    destination = T(table[raw])
+    destination = enumAt[T](table[raw].int)
+    result = slot + 1
+  elif T is ZonedTime:
+    let view = requireCell[T](plan, slot, row)
+    case view.kind
+    of DuckType.TimeTz:
+      destination = view.bindAs(DuckType.TimeTz)[row]
+    of DuckType.TimestampTz:
+      destination = view.bindAs(DuckType.TimestampTz)[row]
+    of DuckType.TimestampTzNs:
+      destination = view.bindAs(DuckType.TimestampTzNs)[row]
+    else:
+      raise newException(ValueError,
+        "cannot decode " & $view.kind & " as ZonedTime")
     result = slot + 1
   elif T is DateTime:
     let view = requireCell[T](plan, slot, row)

@@ -23,10 +23,12 @@
 ## `isSome` else marks the result cell NULL. A plain `T` return always writes
 ## a value. In Tier B the user calls `outVec.setNull` themselves.
 ##
-## Exception contract: any `CatchableError` raised in a callback is caught at
-## the wrapper boundary and forwarded via `duckdb_aggregate_function_set_error`
-## with `getCurrentExceptionMsg()`, aborting the query and surfacing as
-## `OperationError` at the Nim call site.
+## Exception contract: any exception raised in a callback is caught at the
+## wrapper boundary and forwarded via `duckdb_aggregate_function_set_error`,
+## aborting the query and surfacing as `OperationError` at the Nim call site.
+## A `Defect` is reported as `<DefectName>: <msg>` when built with
+## `--panics:off` (the default); `--panics:on` still aborts the process.
+## `destroy` callbacks have no error channel, so exceptions there are swallowed.
 ##
 ## Destructor contract: pass `destroy = myDestroy` only when `S` owns Nim-heap
 ## resources (e.g. `seq`/`ref` fields). POD states need no destroy.
@@ -231,11 +233,18 @@ proc genCdeclProc(name: NimNode, retTy: NimNode, params: openArray[NimNode],
           pragmas = nnkPragma.newTree(ident"cdecl"))
 
 proc wrapErr(body: NimNode, info: NimNode): NimNode =
-  ## Wrap body in try/except CatchableError → duckdb_aggregate_function_set_error.
+  ## Wrap body in try/except Exception → duckdb_aggregate_function_set_error.
   nnkTryStmt.newTree(body,
-    nnkExceptBranch.newTree(newStmtList(newCall(
+    nnkExceptBranch.newTree(bindSym"Exception", newStmtList(newCall(
       bindSym"duckdb_aggregate_function_set_error", info,
-      newDotExpr(newCall(ident"getCurrentExceptionMsg"), ident"cstring")))))
+      newDotExpr(newCall(bindSym"callbackErrorMsg",
+        newCall(bindSym"getCurrentException")), ident"cstring")))))
+
+proc swallowErr(body: NimNode): NimNode =
+  ## Destroy callbacks have no error channel: swallow exceptions there.
+  nnkTryStmt.newTree(body,
+    nnkExceptBranch.newTree(bindSym"Exception",
+      newStmtList(nnkDiscardStmt.newTree(newEmptyNode()))))
 
 proc genStateSize(g: NimNode, stateNode: NimNode): NimNode =
   let info = ident"info"
@@ -526,7 +535,7 @@ proc buildAggregate(con: NimNode, name: string,
       result.add genCdeclProc(gd, newEmptyNode(), [
         newIdentDefs(statesA, nnkPtrTy.newTree(bindSym"duckdb_aggregate_state")),
         newIdentDefs(countA, bindSym"idx_t"),
-      ], destroyBody)
+      ], swallowErr(destroyBody))
 
     # Build & register
     var argKts: seq[NimNode] = @[]
@@ -683,7 +692,7 @@ proc buildAggregate(con: NimNode, name: string,
       result.add genCdeclProc(gd, newEmptyNode(), [
         newIdentDefs(statesA, nnkPtrTy.newTree(bindSym"duckdb_aggregate_state")),
         newIdentDefs(countA, bindSym"idx_t"),
-      ], destroyBody)
+      ], swallowErr(destroyBody))
 
     # Build & register
     var argKts: seq[NimNode] = @[]

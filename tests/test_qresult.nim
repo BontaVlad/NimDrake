@@ -1,6 +1,6 @@
 import unittest2
 import std/[strutils, tables, math, times, options]
-import ../src/[database, query, qresult, codec, table, types, complex, display]
+import ../src/[database, query, qresult, codec, table, types, nested, display]
 
 suite "QResult zero-copy API":
   test "construction + metadata":

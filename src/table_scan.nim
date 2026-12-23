@@ -17,8 +17,11 @@
 ##
 ## .. note:: `QResult[Streaming]` can be registered too, but it is consumed
 ##   (eagerly materialized) first, so it is a snapshot rather than a live view.
-import std/[tables, strformat, locks, macros, sets]
-import /[ffi, database, types, qresult, table_functions, query, seq_source]
+##
+## Exceptions raised while filling (including `Defect`s when built with the
+## default `--panics:off`; `--panics:on` still aborts) surface as `OperationError`.
+import std/[tables, strformat, locks, macros, sets, atomics]
+import /[ffi, database, types, qresult, table_functions, query, seq_source, exceptions]
 
 # ---------------------------------------------------------------------------
 # Kinds supported at bind time.
@@ -35,20 +38,26 @@ const TableScanSupportedKinds* = { ## `DuckType` kinds a registered source may
   DuckType.TimestampS, DuckType.TimestampMs, DuckType.TimestampNs,
   DuckType.Enum, DuckType.UUID, DuckType.Bit, DuckType.TimeTz,
   DuckType.TimestampTz, DuckType.TimestampTzNs, DuckType.UHugeInt,
+  DuckType.List,
 }
 
 # ---------------------------------------------------------------------------
 # Registry types
 # ---------------------------------------------------------------------------
 
+const MorselRows = 122_880
+
 type
   FillerFactory = proc(): FillFn {.closure, gcsafe.}
+  RangeFillerFactory = proc(projectedIds: seq[int]): RangeFillFn
+    {.closure, gcsafe.}
 
   RegistryEntry = ref object
     columns: seq[Column]
     cardinality: Cardinality
     makeFiller: FillerFactory
     makeProjectedFiller: ProjectedFillFactory
+    makeRangeFiller: RangeFillerFactory
 
   ScanRegistry = ref object of RootObj
     ## One per database (keyed by `rawDbHandle` in `extraDataRegistry`).
@@ -63,6 +72,15 @@ type
     ## slot. Shared storage avoids transferring an ORC-managed ref between
     ## DuckDB's init and destruction threads.
     fill: FillFn
+    ## Parallel scans: range filler, row count and the shared morsel counter.
+    rangeFill: RangeFillFn
+    rowCount: int
+    nextRow: Atomic[int]
+
+  LocalInitData = object
+    ## Per-thread chunk cursor inside the currently claimed morsel.
+    cursor: int
+    endRow: int
 
 proc legacyProjectedFiller(
     entry: RegistryEntry, projectedIds: seq[int]): FillFn =
@@ -120,68 +138,103 @@ scanLock.initLock()
 # ---------------------------------------------------------------------------
 
 proc scanBind(info: BindInfo) {.cdecl.} =
-  let tf = cast[ptr TableFunctionBase](duckdb_bind_get_extra_info(info.handle))
-  let registry = cast[ScanRegistry](cast[pointer](tf.extraData))
+  try:
+    let tf = cast[ptr TableFunctionBase](duckdb_bind_get_extra_info(info.handle))
+    let registry = cast[ScanRegistry](cast[pointer](tf.extraData))
 
-  let val = info.getParameter(0)
-  let cs = duckdb_get_varchar(val)
-  let name = $cs
-  duckdb_free(cast[pointer](cs))
-  duckdb_destroy_value(val.addr)
+    let val = info.getParameter(0)
+    let cs = duckdb_get_varchar(val)
+    let name = $cs
+    duckdb_free(cast[pointer](cs))
+    duckdb_destroy_value(val.addr)
 
-  scanLock.acquire()
-  let entry = registry.data.getOrDefault(name)
-  scanLock.release()
-  if entry.isNil:
-    info.setError(fmt"nim_tbl_scan: table '{name}' not found")
-    return
-
-  for col in entry.columns:
-    if col.kind notin TableScanSupportedKinds:
-      info.setError(
-        fmt"nim_tbl_scan: column '{col.name}' has unsupported type {col.kind}")
+    scanLock.acquire()
+    let entry = registry.data.getOrDefault(name)
+    scanLock.release()
+    if entry.isNil:
+      info.setError(fmt"nim_tbl_scan: table '{name}' not found")
       return
-    info.addResultColumn(col.name, col.ltype)
 
-  case entry.cardinality.kind
-  of ckKnown:
-    info.setCardinality(entry.cardinality.count, entry.cardinality.isExact)
-  of ckUnknown:
-    ## -1 is DuckDB's convention for "unknown cardinality".
-    info.setCardinality(-1, false)
+    for col in entry.columns:
+      if col.kind notin TableScanSupportedKinds:
+        info.setError(
+          fmt"nim_tbl_scan: column '{col.name}' has unsupported type {col.kind}")
+        return
+      info.addResultColumn(col.name, col.ltype)
 
-  # The entry is also held by `ScanRegistry.data` until the database closes;
-  # this reference only lives as long as DuckDB's bind data.
-  info.setBindData(entry)
+    case entry.cardinality.kind
+    of ckKnown:
+      info.setCardinality(entry.cardinality.count, entry.cardinality.isExact)
+    of ckUnknown:
+      ## -1 is DuckDB's convention for "unknown cardinality".
+      info.setCardinality(-1, false)
+
+    # The entry is also held by `ScanRegistry.data` until the database closes;
+    # this reference only lives as long as DuckDB's bind data.
+    info.setBindData(entry)
+  except Exception as e:
+    info.setError(callbackErrorMsg(e))
 
 proc scanInit(info: InitInfo) {.cdecl.} =
-  let entry = cast[RegistryEntry](info.getBindData())
-  let projectedCount = info.columnCount
-  var projectedIds = newSeq[int](projectedCount)
-  for i in 0 ..< projectedCount:
-    projectedIds[i] = info.columnIndex(i)
-  var fill =
-    if entry.makeProjectedFiller != nil:
-      entry.makeProjectedFiller(projectedIds)
-    elif projectedCount == entry.columns.len:
-      entry.makeFiller()
+  try:
+    let entry = cast[RegistryEntry](info.getBindData())
+    let projectedCount = info.columnCount
+    var projectedIds = newSeq[int](projectedCount)
+    for i in 0 ..< projectedCount:
+      projectedIds[i] = info.columnIndex(i)
+    if entry.makeRangeFiller != nil and entry.cardinality.kind == ckKnown:
+      let rowCount = entry.cardinality.count
+      info.setMaxThreads(max(1, (rowCount + MorselRows - 1) div MorselRows))
+      var rangeFill = entry.makeRangeFiller(projectedIds)
+      info.setInitData(InitData(rangeFill: move(rangeFill), rowCount: rowCount))
     else:
-      legacyProjectedFiller(entry, projectedIds)
-  info.setInitData(InitData(fill: move(fill)))
+      var fill =
+        if entry.makeProjectedFiller != nil:
+          entry.makeProjectedFiller(projectedIds)
+        elif projectedCount == entry.columns.len:
+          entry.makeFiller()
+        else:
+          legacyProjectedFiller(entry, projectedIds)
+      info.setInitData(InitData(fill: move(fill)))
+  except Exception as e:
+    info.setError(callbackErrorMsg(e))
+
+proc scanLocalInit(info: InitInfo) {.cdecl.} =
+  try:
+    let entry = cast[RegistryEntry](info.getBindData())
+    if entry.makeRangeFiller != nil and entry.cardinality.kind == ckKnown:
+      info.setInitData(LocalInitData())
+  except Exception as e:
+    info.setError(callbackErrorMsg(e))
 
 proc scanMain(info: FunctionInfo, rawChunk: duckdb_data_chunk) {.cdecl.} =
-  let initData = cast[ptr InitData](info.getInitData())
-  # Borrow the closure environment on the DuckDB worker thread. An owning copy
-  # would register an ORC cycle root on this thread and unregister it on the
-  # Nim thread when DuckDB destroys the init data.
-  var fill {.cursor.} = initData[].fill
   var n = 0
   try:
-    n = fill(rawChunk)
-  except CatchableError:
+    let initData = cast[ptr InitData](info.getInitData())
+    if initData[].rangeFill != nil:
+      # Borrow the closure environment on the DuckDB worker thread; see the
+      # fill branch below.
+      var rangeFill {.cursor.} = initData[].rangeFill
+      let local = cast[ptr LocalInitData](info.getLocalInitData())
+      if local[].cursor >= local[].endRow:
+        let first = initData[].nextRow.fetchAdd(MorselRows)
+        if first < initData[].rowCount:
+          local[].cursor = first
+          local[].endRow = min(first + MorselRows, initData[].rowCount)
+      if local[].cursor < local[].endRow:
+        let last = min(local[].cursor + VECTOR_SIZE, local[].endRow)
+        n = rangeFill(rawChunk, local[].cursor, last)
+        local[].cursor = last
+    else:
+      # Borrow the closure environment on the DuckDB worker thread. An owning
+      # copy would register an ORC cycle root on this thread and unregister it
+      # on the Nim thread when DuckDB destroys the init data.
+      var fill {.cursor.} = initData[].fill
+      n = fill(rawChunk)
+  except Exception as e:
     # Never let a Nim exception cross the C callback boundary: report it as a
     # DuckDB error so the query fails cleanly.
-    info.setError(getCurrentExceptionMsg())
+    info.setError(callbackErrorMsg(e))
   duckdb_data_chunk_set_size(rawChunk, n.idx_t)
 
 # ---------------------------------------------------------------------------
@@ -219,6 +272,7 @@ proc ensureRegistered(con: Connection): ScanRegistry =
       parameters = @[newLogicalType(DuckType.Varchar)],
       bindProc = scanBind,
       initProc = scanInit,
+      initLocalProc = scanLocalInit,
        mainProc = scanMain,
        extraData = result,
        projectionPushdown = true,
@@ -249,12 +303,14 @@ proc registerEntry(
     con: Connection, name: string,
     columns: seq[Column], card: Cardinality,
     makeFiller: FillerFactory,
-    makeProjectedFiller: ProjectedFillFactory = nil
+    makeProjectedFiller: ProjectedFillFactory = nil,
+    makeRangeFiller: RangeFillerFactory = nil
 ) =
   let extra = ensureRegistered(con)
   let entry = RegistryEntry(
     columns: columns, cardinality: card, makeFiller: makeFiller,
-    makeProjectedFiller: makeProjectedFiller)
+    makeProjectedFiller: makeProjectedFiller,
+    makeRangeFiller: makeRangeFiller)
   scanLock.acquire()
   try:
     extra.data[name] = entry
@@ -285,9 +341,18 @@ proc registerImpl*[S: TableSource](
   ## Register any source that satisfies the `TableSource` concept.
   ## The concept (defined in qresult.nim) requires:
   ##   columns(s): ``seq[Column]``,  cardinality(s): Cardinality,  newFiller(s): FillFn
-  mixin columns, cardinality, newFiller
-  registerEntry(con, name, source.columns, source.cardinality,
-    proc(): FillFn {.closure, gcsafe.} = source.newFiller)
+  ## Sources that also define `newProjectedFiller(s, ids)` get projection-aware
+  ## scans; the rest fall back to the `legacyProjectedFiller` adapter.
+  mixin columns, cardinality, newFiller, newProjectedFiller
+  when compiles(source.newProjectedFiller(@[])):
+    let src = source
+    registerEntry(con, name, src.columns, src.cardinality,
+      proc(): FillFn {.closure, gcsafe.} = src.newFiller,
+      proc(projectedIds: seq[int]): FillFn {.closure, gcsafe.} =
+        src.newProjectedFiller(projectedIds))
+  else:
+    registerEntry(con, name, source.columns, source.cardinality,
+      proc(): FillFn {.closure, gcsafe.} = source.newFiller)
 
 proc registerImpl*(con: Connection, name: string,
     source: sink QResult[Materialized]) =
@@ -318,7 +383,9 @@ proc registerSeqSourceImpl[T: object](
   registerEntry(con, name, s.columns, s.cardinality,
     proc(): FillFn {.closure, gcsafe.} = s.newFiller,
     proc(projectedIds: seq[int]): FillFn {.closure, gcsafe.} =
-      s.newProjectedFiller(projectedIds))
+      s.newProjectedFiller(projectedIds),
+    proc(projectedIds: seq[int]): RangeFillFn {.closure, gcsafe.} =
+      s.newRangeProjectedFiller(projectedIds))
 
 # ---------------------------------------------------------------------------
 # register macro — deduce name from variable, overridable via `name=`

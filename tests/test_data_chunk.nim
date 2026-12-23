@@ -187,8 +187,15 @@ suite "DataChunk write []= — strings and blobs":
     c.setSize(2)
     var w = c.bindAs(0, DuckType.Bit)
     w[0] = "1010"
-    w[1] = ""
-    check w.toSeq == @["1010", ""]
+    w[1] = "110101011"
+    check w.toSeq == @["1010", "110101011"]
+
+  test "an empty bit string is rejected, as DuckDB has no empty BIT":
+    let c = newDataChunk(@[newColumn("b", newLogicalType(DuckType.Bit))])
+    c.setSize(1)
+    var w = c.bindAs(0, DuckType.Bit)
+    expect ValueError:
+      w[0] = ""
 
 # ---------------------------------------------------------------------------
 # Nulls

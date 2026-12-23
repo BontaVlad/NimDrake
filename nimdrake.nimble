@@ -7,14 +7,17 @@ author        = "Sergiu Vlad Bonta"
 description   = "Duckdb nim wrapper"
 license       = "MIT"
 srcDir        = "src"
-bin           = @["nimdrake"]
 
 # Dependencies - normal/prod
 # Required by code under src/ at build/runtime.
 
-requires "nim >= 2.0.0", "nint128", "decimal >= 0.0.2",
-         "terminaltables >= 0.1.1", "uuid4 >= 0.9.3", "fusion >= 1.2",
-         "threading >= 0.2.1"
+requires "nim >= 2.2.6 & < 3.0.0",
+         "nint128 >= 0.3.3 & < 1.0.0",
+         "decimal >= 0.0.4 & < 1.0.0",
+         "terminaltables >= 0.1.1 & < 1.0.0",
+         "uuid4 >= 0.9.3 & < 1.0.0",
+         "fusion >= 1.2.0 & < 2.0.0",
+         "threading >= 0.3.0 & < 1.0.0"
 
 # Optional features
 # Activate with: nimble install --parser:declarative --features:arrow
@@ -25,10 +28,10 @@ requires "nim >= 2.0.0", "nint128", "decimal >= 0.0.2",
 # See https://github.com/BontaVlad/narrow for details.
 
 feature "arrow":
-  requires "narrow >= 0.1.0"
+  requires "narrow >= 0.1.0 & < 1.0.0"
 
 feature "tensor":
-  requires "arraymancer"
+  requires "arraymancer >= 0.7.33 & < 1.0.0"
 
 # Dependencies - dev
 # Only used by tests, benchmarks, or wrapper regeneration (-d:useFuthark).
@@ -36,8 +39,9 @@ feature "tensor":
 # Code can gate on `when defined(features.nimdrake.dev)`.
 
 dev:
-  requires "criterion >= 0.3.1", "unittest2 >= 0.2.3",
-           "nimibook >= 0.4.0"
+  requires "criterion >= 0.3.1 & < 1.0.0",
+           "unittest2 >= 0.3.0 & < 1.0.0",
+           "nimibook >= 0.4.0 & < 1.0.0"
 
 # Tasks
 
@@ -193,18 +197,6 @@ task fetchLib, "Download the DuckDB native library for this platform":
 
 before install:
   fetchLib()
-
-when defined(windows):
-  after install:
-    # Nimble's global install puts the generated binary beside this file.
-    # Keep the DLL beside it so Windows can resolve the runtime dependency.
-    let installedDll =
-      if fileExists("include/duckdb.dll"): "include/duckdb.dll"
-      elif fileExists("src/include/duckdb.dll"): "src/include/duckdb.dll"
-      else: ""
-    if installedDll.len > 0:
-      exec "copy /Y " & quoteShell(installedDll) & " " &
-        quoteShell("duckdb.dll")
 
 task test, "run testament":
   exec "testament p \"./tests/**/test_*.nim\""

@@ -12,8 +12,9 @@
 ## time, before the first connection.
 ##
 ## For a complete example, see the `nimdrake` module docs.
-import /[ffi, config, exceptions]
+import /[ffi, config, exceptions, types]
 import threading/smartptrs
+
 
 type
   DbObj = object
@@ -22,9 +23,16 @@ type
   Database* = object ## Owns a DuckDB database handle via a shared pointer.
     p: SharedPtr[DbObj]
 
+  CachedStatement = object
+    sql: string
+    stmt: Statement
+
   ConnObj* = object ## Connection internals; kept exported for FFI accessors.
     handle: duckdbConnection
     db: SharedPtr[DbObj]      # keeps the database alive as long as this connection does
+    stmtCache: seq[CachedStatement]
+    stmtCacheCap: int
+    detachedStmt: CachedStatement # statement possibly still behind a streaming result
 
   Connection* = object ## A live connection into a `Database`. Thread-safe but
                        ## serialized while a query runs; prefer one per thread.
@@ -47,10 +55,96 @@ proc `=destroy`(obj: var DbObj) =
       dbCloseHook(cast[pointer](obj.handle))
     duckdb_close(obj.handle.addr)
 
+proc destroyStatement*(stmt: var Statement) {.inline.} =
+  ## Frees a prepared statement and resets `stmt` to an empty handle.
+  `=destroy`(stmt)
+  wasMoved(stmt)
+
 proc `=destroy`(obj: var ConnObj) =
+  obj.stmtCache.setLen(0)
+  reset(obj.stmtCache)
+  destroyStatement(obj.detachedStmt.stmt)
+  obj.detachedStmt.sql.setLen(0)
   if obj.handle != nil:
     duckdb_disconnect(obj.handle.addr)
   reset(obj.db)
+
+# --- Prepared-statement cache ------------------------------------------------
+
+proc takeCachedStatement*(con: Connection, sql: string): Statement =
+  ## Removes and returns the cached statement for `sql`, or an empty handle.
+  let cache = addr con.p.stmtCache
+  for i in 0 ..< cache[].len:
+    if cache[][i].sql == sql:
+      result = move cache[][i].stmt
+      cache[].delete(i)
+      return
+
+proc putCachedStatement*(con: Connection, sql: string, stmt: var Statement) =
+  ## Clears bindings and stores `stmt` for `sql`; destroys it when caching is
+  ## off or clearing bindings fails.
+  if cast[ptr duckdbPreparedStatement](stmt) == nil:
+    return
+  if con.p.stmtCacheCap <= 0 or
+      duckdb_clear_bindings(stmt) != enumDuckDbState.Duckdbsuccess:
+    destroyStatement(stmt)
+    return
+  for i in 0 ..< con.p.stmtCache.len:
+    if con.p.stmtCache[i].sql == sql:
+      con.p.stmtCache.delete(i)
+      break
+  while con.p.stmtCache.len >= con.p.stmtCacheCap:
+    con.p.stmtCache.delete(0)
+  var entry = CachedStatement(sql: sql, stmt: move stmt)
+  con.p.stmtCache.add(move entry)
+
+proc takeDetachedStatement*(
+    con: Connection): tuple[sql: string, stmt: Statement] =
+  ## Removes the statement left behind by the last streaming execution.
+  result.sql = move con.p.detachedStmt.sql
+  result.stmt = move con.p.detachedStmt.stmt
+
+proc setDetachedStatement*(con: Connection, sql: string, stmt: var Statement) =
+  ## Keeps `stmt` for `sql` out of the cache until the next execution.
+  if cast[ptr duckdbPreparedStatement](stmt) == nil:
+    return
+  if duckdb_clear_bindings(stmt) != enumDuckDbState.Duckdbsuccess:
+    destroyStatement(stmt)
+    return
+  destroyStatement(con.p.detachedStmt.stmt)
+  con.p.detachedStmt.sql = sql
+  con.p.detachedStmt.stmt = move stmt
+
+proc clearStatementCache*(con: Connection) =
+  ## Destroys every prepared statement cached on `con`.
+  con.p.stmtCache.setLen(0)
+  destroyStatement(con.p.detachedStmt.stmt)
+  con.p.detachedStmt.sql.setLen(0)
+
+proc statementCacheSize*(con: Connection): int {.inline.} =
+  ## Maximum number of prepared statements kept on this connection; `0` (the
+  ## default) means the cache is off.
+  con.p.stmtCacheCap
+
+proc `statementCacheSize=`*(con: Connection, n: int) =
+  ## Keeps up to `n` prepared statements on this connection, so running the same
+  ## SQL text with arguments again skips parsing and planning. `0` (the
+  ## default) turns the cache off; shrinking drops the least recently used
+  ## statements first.
+  ##
+  ## The cache is opt-in because a kept plan can go stale. DuckDB notices changed
+  ## tables, but a kept plan can miss: new files matching a glob such as
+  ## `'logs/*.parquet'`, a replaced macro, a replaced view that reads no table,
+  ## `SET VARIABLE`, and settings that change how SQL is interpreted. Call
+  ## `clearStatementCache` after such a change, or leave the cache off for a
+  ## connection that depends on them.
+  if n < 0:
+    raise newException(ValueError, "statement cache size must be >= 0")
+  con.p.stmtCacheCap = n
+  while con.p.stmtCache.len > n:
+    con.p.stmtCache.delete(0)
+  if n == 0:
+    clearStatementCache(con)
 
 # --- Accessors ----------------------------------------------------------------
 

@@ -4,7 +4,7 @@
 when defined(features.nimdrake.tensor):
   import arraymancer/tensor
   import std/[strformat]
-  import /[ffi, database, types, qresult, table_scan]
+  import ../[ffi, database, types, qresult, table_scan]
 
   type
     TensorSource*[T] = ref object
@@ -33,17 +33,14 @@ when defined(features.nimdrake.tensor):
       dstChunk: duckdb_data_chunk, colIdx: int,
       t: Tensor[T], startRow, n: int
   ) =
-    if t.strides[0] == 1:
-      let dstVec = duckdb_data_chunk_get_vector(dstChunk, colIdx.idx_t)
-      let dstData = duckdb_vector_get_data(dstVec)
-      let base = t.offset + colIdx * t.strides[1] + startRow
-      copyMem(dstData, t.data[base].unsafeAddr, n * sizeof(T))
-    else:
-      var w = dstChunk.vector(colIdx, tensorDT(T))
-      for i in 0 ..< n:
-        let srcIdx = t.offset + (startRow + i) * t.strides[0] +
-          colIdx * t.strides[1]
-        w[i] = t.data[srcIdx]
+    ## Copies `n` rows of column `colIdx` into the chunk, reading the tensor's
+    ## buffer directly so slices and row- or column-major layouts all work.
+    let source = t.unsafe_raw_offset()
+    let base = colIdx * t.strides[1]
+    let stride = t.strides[0]
+    var w = vector[tensorDT(T)](dstChunk, colIdx, n)
+    for i in 0 ..< n:
+      w[i] = source[base + (startRow + i) * stride]
 
   proc newFiller*[T](s: TensorSource[T]): FillFn =
     var row = 0

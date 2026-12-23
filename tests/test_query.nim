@@ -2,7 +2,7 @@ import std/[sequtils, times, options, tables]
 import unittest2
 import nint128
 import utils
-import ../src/[ffi, database, qresult, types, complex, query, transaction, exceptions, config, codec]
+import ../src/[ffi, database, qresult, types, nested, query, transaction, exceptions, config, codec]
 import ../src/compatibility/decimal_compat
 
 iterator tupleRows(): (int64, string) {.closure.} =
@@ -645,7 +645,7 @@ suite "Test appender dispatch":
     expect OperationError:
       discard conn.executeMaterialized(stmt)
     var tooMany = conn.newStatement("INSERT INTO parameter_count VALUES (?)")
-    expect OperationError:
+    expect ValueError:
       discard conn.executeMaterialized(tooMany, (1'i64, 2'i64))
 
   test "appendRows NimValue rolls back a producer failure":
@@ -1279,6 +1279,25 @@ suite "Prepared statement reuse":
     for chunk in r:
       check chunk.bindAs(0, DuckType.BigInt).toSeq == @[10'i64, 20, 30]
       check chunk.bindAs(1, DuckType.Varchar).toSeq == @["ten", "twenty", "thirty"]
+
+  test "Reused prepared stmt rejects too few and too many arguments":
+    let conn = newDatabase().connect()
+    conn.execute("CREATE TABLE reuse_args (x BIGINT, y VARCHAR)")
+    let prepared = newStatement(conn, "INSERT INTO reuse_args VALUES (?, ?)")
+    conn.executeMaterialized(prepared, (10'i64, "ten"))
+    try:
+      conn.executeMaterialized(prepared, (20'i64,))
+      check false
+    except ValueError as e:
+      check e.msg == "expected 2 arguments, got 1"
+    try:
+      conn.executeMaterialized(prepared, (20'i64, "twenty", "extra"))
+      check false
+    except ValueError as e:
+      check e.msg == "expected 2 arguments, got 3"
+    check conn.execute("SELECT count(*)::BIGINT FROM reuse_args").scalar(DuckType.BigInt) == 1
+    conn.executeMaterialized(prepared, (40'i64, "forty"))
+    check conn.execute("SELECT count(*)::BIGINT FROM reuse_args").scalar(DuckType.BigInt) == 2
 
 suite "Pending statement state machine":
   test "Pending streaming state transitions and abandon":

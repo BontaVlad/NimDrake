@@ -1,5 +1,5 @@
 name: 'Setup Nim'
-description: 'Install Nim stable, cache nimble packages, install project dependencies'
+description: 'Install Nim, cache nimble packages, install project dependencies'
 
 inputs:
   repo-token:
@@ -9,6 +9,10 @@ inputs:
     description: 'Use the msys2 shell for commands (Windows only)'
     required: false
     default: 'false'
+  nim-version:
+    description: 'Nim version to install'
+    required: false
+    default: 'stable'
 
 runs:
   using: 'composite'
@@ -26,7 +30,7 @@ runs:
     - name: Install Nim
       uses: jiro4989/setup-nim-action@v2
       with:
-        nim-version: stable
+        nim-version: ${{ inputs.nim-version }}
         repo-token: ${{ inputs.repo-token }}
 
     - name: Install Nim dependencies

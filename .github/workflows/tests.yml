@@ -128,6 +128,79 @@ jobs:
         shell: msys2 {0}
         run: just --set mode release test 4 --durations=all
 
+  # Install the package from the checkout and use it from a project outside the
+  # repository. Catches packaging mistakes (missing files, link flags, rpaths).
+  consumer:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - macos-latest
+          - windows-latest
+    env:
+      NIMBLE_USE_SYSTEM_NIM: "1"
+      DUCKDB_VERSION: '1.5.4'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSYS2 (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          cache: true
+          path-type: inherit
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-pkg-config
+            mingw-w64-x86_64-git
+            unzip
+
+      - name: Install DuckDB
+        uses: ./.github/actions/install-duckdb
+        with:
+          cache-suffix: consumer
+          msys2-shell: ${{ runner.os == 'Windows' }}
+
+      - name: Setup Nim
+        uses: ./.github/actions/setup-nim
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          msys2-shell: ${{ runner.os == 'Windows' }}
+
+      - name: Install package from checkout
+        shell: ${{ runner.os == 'Windows' && 'msys2 {0}' || 'bash' }}
+        run: nimble install -y --useSystemNim
+
+      - name: Build and run consumer (Linux/macOS)
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          rm -rf ../nimdrake-consumer
+          cp -r tests/consumer ../nimdrake-consumer
+          cd ../nimdrake-consumer
+          nimble build -y
+          ./consumer
+
+      - name: Build and run consumer (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          # Windows has no rpath: the DLL must be on PATH at runtime.
+          pkg="$(cygpath -u "$(nimble path nimdrake | head -n 1)")"
+          echo "NimDrake package: $pkg"
+          export PATH="$pkg/include:$PATH"
+          rm -rf ../nimdrake-consumer
+          cp -r tests/consumer ../nimdrake-consumer
+          cd ../nimdrake-consumer
+          nimble build -y --passC:-Wno-implicit-function-declaration
+          ./consumer.exe
+
   # narrow (Arrow GLib bindings) is an optional feature, so the main matrix
   # never builds it. Homebrew ships a current apache-arrow-glib, while on
   # Ubuntu narrow's own CI has to build GLib 2.86 from source, so macOS is
@@ -179,3 +252,61 @@ jobs:
 
       - name: Test (arrow, release)
         run: just --set mode release test 4 --features=arrow --durations=all
+
+  # The oldest Nim that nimdrake.nimble allows: build and run a few central
+  # tests, so the lower bound stays true.
+  oldest-nim:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      NIMBLE_USE_SYSTEM_NIM: "1"
+      DUCKDB_VERSION: '1.5.4'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install DuckDB
+        uses: ./.github/actions/install-duckdb
+        with:
+          cache-suffix: oldest-nim
+
+      - name: Setup Nim
+        uses: ./.github/actions/setup-nim
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          nim-version: '2.2.6'
+
+      - name: Test
+        run: |
+          set -euo pipefail
+          for t in test_database test_query test_struct_mapping test_scalar_functions; do
+            nim c -r --hints:off "tests/$t.nim"
+          done
+
+  # The optional Arraymancer feature, which the main matrix never builds.
+  tensor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      NIMBLE_USE_SYSTEM_NIM: "1"
+      DUCKDB_VERSION: '1.5.4'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install BLAS and LAPACK
+        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev liblapack-dev
+
+      - name: Install DuckDB
+        uses: ./.github/actions/install-duckdb
+        with:
+          cache-suffix: tensor
+
+      - name: Setup Nim
+        uses: ./.github/actions/setup-nim
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Arraymancer
+        run: nimble install -y --useSystemNim --parser:declarative --features:tensor
+
+      - name: Test (tensor)
+        run: nim c -r --hints:off -d:features.nimdrake.tensor tests/test_tensor.nim

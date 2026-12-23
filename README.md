@@ -20,7 +20,7 @@ It provides high-level SQL execution and low-level typed access to DuckDB
 result chunks. Primitive columns can be read through zero-copy views over
 DuckDB's columnar buffers.
 
-- **Target versions:** DuckDB 1.5.4 (default) and 2.0.1, Nim `>= 2.0.0`
+- **Target versions:** DuckDB 1.5.4 (default) and 2.0.1, Nim `>= 2.2.6`
 - **License:** MIT
 - **Status:** pre-alpha; APIs and behavior can change
 
@@ -69,6 +69,13 @@ checksum for supported platforms:
 When building from source, NimDrake first uses the library under
 `src/include/`. If it is not present, it searches for a system installation
 through `pkg-config` and platform-specific library paths.
+
+On Linux and macOS, the linker records the library location in the programs
+you build. Windows has no such search path: the installed package keeps the
+DLL at `include/duckdb.dll` (run `nimble path nimdrake` to see the package
+root). Put that `include` directory on `PATH`, or copy `duckdb.dll` beside
+your executable, before running a program that uses NimDrake. When building
+from source the DLL is in `src/include/` instead.
 
 To vendor the library manually, run:
 
@@ -197,6 +204,29 @@ echo con.execute("SELECT * FROM people ORDER BY id")
 Use `executeMaterialized` for `INSERT`, `UPDATE`, and `DELETE` statements.
 DuckDB does not return streaming results for these statements.
 
+To insert many rows through one statement, or to run a script with several
+statements:
+
+```nim
+con.executeMany("INSERT INTO people VALUES (?, ?, ?)", [
+  (3'i64, "Carol", true),
+  (4'i64, "Dan", false)])
+
+for result in con.executeScript("CREATE TABLE a (i INT); INSERT INTO a VALUES (1); FROM a"):
+  echo result
+```
+
+Queries that take arguments are planned on every call. Turn on the statement
+cache for a connection that repeats the same SQL:
+
+```nim
+con.statementCacheSize = 32
+```
+
+The cache is off by default because a kept plan can miss changes that DuckDB does
+not track, such as new files matching `'logs/*.parquet'` or a replaced macro. Call
+`con.clearStatementCache()` after such a change.
+
 ### Bulk inserts
 
 Use an appender when inserting many rows:
@@ -246,6 +276,18 @@ con.registerScalar(multiply)
 echo con.execute("SELECT multiply(3::BIGINT, 7::BIGINT)")
 ```
 
+For large scans, `registerScalarColumns` passes whole column vectors to your proc
+instead of one row at a time:
+
+```nim
+proc triple(a: Vector[DuckType.BigInt], result: var Vector[DuckType.BigInt]) =
+  for i in 0 ..< result.len:
+    result[i] = a[i] * 3
+
+con.registerScalarColumns("triple", triple)
+echo con.execute("SELECT sum(triple(i)) FROM range(1000000) t(i)")
+```
+
 Register a closure iterator as a table function:
 
 ```nim
@@ -256,6 +298,33 @@ iterator countToN(count: int): int {.closure.} =
 con.registerTableFunction(countToN)
 echo con.execute("SELECT * FROM countToN(5)")
 ```
+
+Add your own file format for `COPY ... TO`. `open` returns the state of one
+copy, `write` gets each chunk, and `close` runs at the end:
+
+```nim
+type TsvFile {.acyclic.} = ref object
+  file: File
+
+proc openTsv(ctx: CopyContext): TsvFile =
+  TsvFile(file: open(ctx.filePath, fmWrite))
+
+proc writeTsv(tsv: TsvFile, chunk: DataChunk) =
+  let ids = chunk.bindAs(0, DuckType.BigInt)
+  let names = chunk.bindAs(1, DuckType.Varchar)
+  for i in 0 ..< ids.len:
+    tsv.file.writeLine($ids[i] & "\t" & names[i])
+
+proc closeTsv(tsv: TsvFile) =
+  tsv.file.close()
+
+con.registerCopyTo("tsv", openTsv, writeTsv, closeTsv)
+con.execute("COPY (SELECT 1::BIGINT, 'duck') TO 'ducks.tsv' (FORMAT tsv)")
+```
+
+Scalar functions also accept enums, decimals, sequences and objects, and an
+`openArray[T]` as last parameter takes any number of arguments.
+`registerScalarOverloads` puts several procs under one SQL name.
 
 Use named tuples for table functions with multiple output columns. Use
 `Option[T]` parameters or return values for nullable values. See the
@@ -327,6 +396,9 @@ let result = con.executeStreaming(stmt)
 for batch in result.toArrowStream():
   echo batch.schema
 ```
+
+In the other direction, `con.register(newArrowSource(table, con), name = "people")`
+makes an Arrow table queryable from SQL and converts it only as it is scanned.
 
 See [Optional Arrow support](#optional-arrow-support) for installation
 requirements and the [Arrow results cookbook](https://bontavlad.github.io/NimDrake/cookbook/datatypes/arrow_results.html)

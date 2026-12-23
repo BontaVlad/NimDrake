@@ -22,10 +22,13 @@
 ## The zero-copy descent procs in ``qresult.nim`` remain the hot path for
 ## performance-sensitive code.
 
-import std/[tables, hashes, times, options, strutils]
+import std/[tables, hashes, macros, times, options, strutils]
 import nint128
 
-import /[ffi, types, qresult, codec]
+import /[ffi, types, qresult, codec, field_pragmas]
+
+const variantPlaceholder* = "<VARIANT: cast to JSON or VARCHAR in SQL>"
+  ## Text held by a materialized `VARIANT` cell; the binary format is not decoded.
 
 # ---------------------------------------------------------------------------
 # NimValue — sum-type materialized value
@@ -428,7 +431,7 @@ proc appendFormat(result: var string, v: NimValue, quoteStr: bool) =
       appendTemporalDate(result, dt.year, ord(dt.month), int(dt.monthday))
   of nvTime:
     appendTemporalTime(result, v.timeVal.toUnix,
-      int(v.timeVal.nanosecond), 6)
+      int(v.timeVal.nanosecond), 9)
   of nvTimeTz:
     appendTemporalTime(result, v.timeTzVal.time.toUnix,
       int(v.timeTzVal.time.nanosecond), 6)
@@ -567,9 +570,17 @@ proc toNimValue*(cv: ColumnView, i: int): NimValue =
   of DuckType.Bit:
     let v = cv.bindAs(DuckType.Bit)
     result = NimValue(kind: nvString, strVal: v[i])
+  of DuckType.Bignum:
+    let v = cv.bindAs(DuckType.Bignum)
+    result = NimValue(kind: nvString, strVal: v[i])
   of DuckType.Blob:
     let v = cv.bindAs(DuckType.Blob)
     result = NimValue(kind: nvBlob, blobVal: v[i])
+  of DuckType.Geometry:
+    let v = cv.bindAs(DuckType.Geometry)
+    result = NimValue(kind: nvBlob, blobVal: v[i])
+  of DuckType.Variant:
+    result = NimValue(kind: nvString, strVal: variantPlaceholder)
   of DuckType.HugeInt:
     let v = cv.bindAs(DuckType.HugeInt)
     result = NimValue(kind: nvHuge, hugeVal: v[i])
@@ -600,6 +611,9 @@ proc toNimValue*(cv: ColumnView, i: int): NimValue =
     result = NimValue(kind: nvDate, dateVal: v[i])
   of DuckType.Time:
     let v = cv.bindAs(DuckType.Time)
+    result = NimValue(kind: nvTime, timeVal: v[i])
+  of DuckType.TimeNs:
+    let v = cv.bindAs(DuckType.TimeNs)
     result = NimValue(kind: nvTime, timeVal: v[i])
   of DuckType.TimeTz:
     let v = cv.bindAs(DuckType.TimeTz)
@@ -749,7 +763,11 @@ proc toNimValue*[T](value: T): NimValue =
     when kind == DuckType.Invalid:
       var fields = newSeq[(string, NimValue)]()
       for name, field in fieldPairs(value):
-        fields.add((name, toNimValue(field)))
+        when hasCustomPragma(field, sqlName):
+          const memberName = stringPragmaArg(field, "sqlName")
+          fields.add((memberName, toNimValue(field)))
+        else:
+          fields.add((name, toNimValue(field)))
       result = NimValue(kind: nvStruct, fields: fields)
     else:
       {.error: "toNimValue: unsupported scalar object type " & $T.}
@@ -917,8 +935,18 @@ proc toNimValues*(cv: ColumnView): seq[NimValue] =
     fillScalar(DuckType.Varchar, makeString)
   of DuckType.Bit:
     fillScalar(DuckType.Bit, makeString)
+  of DuckType.Bignum:
+    fillScalar(DuckType.Bignum, makeString)
   of DuckType.Blob:
     fillScalar(DuckType.Blob, makeBlob)
+  of DuckType.Geometry:
+    fillScalar(DuckType.Geometry, makeBlob)
+  of DuckType.Variant:
+    for i in 0 ..< cv.length:
+      if cv.valid(i):
+        result[i] = NimValue(kind: nvString, strVal: variantPlaceholder)
+      else:
+        result[i] = NimValue(kind: nvNull)
   of DuckType.HugeInt:
     let v = cv.bindAs(DuckType.HugeInt)
     for i in 0 ..< cv.length:
@@ -940,6 +968,8 @@ proc toNimValues*(cv: ColumnView): seq[NimValue] =
     fillScalar(DuckType.Date, makeDate)
   of DuckType.Time:
     fillScalar(DuckType.Time, makeTime)
+  of DuckType.TimeNs:
+    fillScalar(DuckType.TimeNs, makeTime)
   of DuckType.TimeTz:
     fillScalar(DuckType.TimeTz, makeTimeTz)
   of DuckType.TimestampTz:

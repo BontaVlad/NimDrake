@@ -1,7 +1,14 @@
 ## Register Arrow data (narrow `RecordBatch` / `ArrowTable`) as DuckDB views.
 ##
-## Conversion happens once, at registration; scans are zero-copy. The data
-## path is:
+## There are two ways to register Arrow data:
+##   * `newMaterialized` converts everything once, at registration. Repeated
+##     scans are then as cheap as possible.
+##   * `newArrowSource` keeps the Arrow data and converts one window of rows at a
+##     time while a query runs, only for the columns the query uses. Registering
+##     is quicker and takes almost no extra memory; a full scan is somewhat
+##     slower.
+##
+## The path of `newMaterialized` is:
 ##
 ##   RecordBatch
 ##     --(1) narrow `slice` (offset/length window, buffers shared)-->
@@ -47,6 +54,7 @@
 when not defined(features.nimdrake.arrow):
   {.error: "narrow_table_scan.nim requires -d:features.nimdrake.arrow".}
 
+import std/algorithm
 import narrow
 import /[database, ffi, types, qresult, arrow]
 import narrow/interop/cdata
@@ -189,6 +197,171 @@ proc convertBatchInto(
       haveCols = true
     q.chunks.add newDataChunk(rawChunk, q.meta)
     off += n
+
+# ---------------------------------------------------------------------------
+# Lazy source — convert one window per scan call
+# ---------------------------------------------------------------------------
+
+type
+  OwnedConvSchema = object
+    handle: duckdb_arrow_converted_schema
+    owned: bool
+
+  OwnedConn = object
+    ## A connection of the source's own: a registered table can be scanned after
+    ## the connection that registered it was closed.
+    handle: duckdb_connection
+
+  ArrowScan* = ref object ## Lazy `TableSource` over one or more narrow batches.
+    batches: seq[RecordBatch]
+    schema: Schema
+    conn: OwnedConn
+    conv: OwnedConvSchema
+    cols: seq[Column]
+    totalRows: int64
+
+  ArrowScanState = ref object
+    conv: OwnedConvSchema
+    batchIdx: int
+    rowOff: int64
+    kept: seq[int]
+    outputMap: seq[int]
+
+proc `=destroy`(c: OwnedConvSchema) =
+  if c.owned and c.handle != nil:
+    duckdb_destroy_arrow_converted_schema(c.handle.addr)
+
+proc `=destroy`(c: OwnedConn) =
+  if c.handle != nil:
+    duckdb_disconnect(c.handle.addr)
+
+proc `=copy`(dest: var OwnedConn, source: OwnedConn) {.error.}
+
+proc openOwnConn(conn: Connection): OwnedConn =
+  if duckdb_connect(conn.rawDbHandle, result.handle.addr) != enumDuckDbState.Duckdbsuccess:
+    raise newException(OperationError,
+      "Failed to open a connection for the Arrow scan")
+
+proc makeArrowScan(
+    schema: Schema, batches: seq[RecordBatch], conn: Connection
+): ArrowScan =
+  let cSchema = exportSchema(schema)
+  defer: releaseSchema(cSchema)
+  let convSchema = convertSchema(conn.rawHandle, cSchema)
+  var totalRows = 0'i64
+  for b in batches: totalRows += b.nRows
+  var src = ArrowScan(
+    batches: batches, schema: schema, conn: openOwnConn(conn),
+    conv: OwnedConvSchema(handle: convSchema, owned: true),
+    totalRows: totalRows)
+  try:
+    let emptyBatch =
+      if batches.len > 0: batches[0].slice(0, 0)
+      else: newRecordBatchBuilder(schema).flush()
+    let rawChunk = convertWindow(conn.rawHandle, emptyBatch, convSchema)
+    try:
+      src.cols = buildChunkMeta(schema, rawChunk).columns
+    finally:
+      duckdb_destroy_data_chunk(rawChunk.addr)
+  except:
+    var c {.cursor.} = src.conv
+    if c.owned and c.handle != nil:
+      duckdb_destroy_arrow_converted_schema(c.handle.addr)
+    src.conv.handle = nil
+    raise
+  result = src
+
+proc newProjectedFiller*(
+    src: ArrowScan, projectedIds: seq[int]
+): FillFn {.gcsafe.} =
+  ## Converts one window per call, only for the columns the scan projects.
+  let nCols = src.schema.nFields
+  var kept = newSeq[int]()
+  for sourceIndex in projectedIds:
+    doAssert sourceIndex >= 0 and sourceIndex < nCols,
+      "projected source column out of range"
+    if sourceIndex notin kept:
+      kept.add sourceIndex
+  kept.sort()
+
+  var state = ArrowScanState(kept: kept)
+  var outputMap = newSeq[int](projectedIds.len)
+  for i, sourceIndex in projectedIds:
+    outputMap[i] = kept.find(sourceIndex)
+  state.outputMap = outputMap
+
+  if kept.len == nCols:
+    state.conv = OwnedConvSchema(handle: src.conv.handle, owned: false)
+  else:
+    {.cast(gcsafe).}:
+      var fields = newSeq[Field](kept.len)
+      for i, sourceIndex in kept:
+        fields[i] = src.schema[sourceIndex]
+      let projSchema = newSchema(fields)
+      let cSchema = exportSchema(projSchema)
+      defer: releaseSchema(cSchema)
+      state.conv = OwnedConvSchema(
+        handle: convertSchema(src.conn.handle, cSchema), owned: true)
+
+  let vecSize = duckdb_vector_size().int64
+  let batches = src.batches
+  let conv = state.conv.handle
+  result = proc(chunk: duckdb_data_chunk): int {.closure, gcsafe.} =
+    let st = state
+    while st.batchIdx < batches.len and batches[st.batchIdx].nRows == 0:
+      inc st.batchIdx
+    if st.batchIdx >= batches.len:
+      return 0
+    let batch = batches[st.batchIdx]
+    let n = min(vecSize, batch.nRows - st.rowOff)
+    var win =
+      if st.rowOff == 0 and n == batch.nRows: batch
+      else: batch.slice(st.rowOff, n)
+    st.rowOff += n
+    if st.rowOff >= batch.nRows:
+      inc st.batchIdx
+      st.rowOff = 0
+    if st.kept.len == 0:
+      return n.int
+    if st.kept.len != nCols:
+      for ci in countdown(nCols - 1, 0):
+        if ci notin st.kept:
+          win = win.removeColumn(ci.uint)
+    var rawChunk: duckdb_data_chunk
+    {.cast(gcsafe).}:
+      rawChunk = convertWindow(src.conn.handle, win, conv)
+    try:
+      for outIdx, keptPos in st.outputMap:
+        duckdb_vector_reference_vector(
+          duckdb_data_chunk_get_vector(chunk, outIdx.idx_t),
+          duckdb_data_chunk_get_vector(rawChunk, keptPos.idx_t))
+    finally:
+      duckdb_destroy_data_chunk(rawChunk.addr)
+    n.int
+
+proc newFiller*(src: ArrowScan): FillFn {.gcsafe.} =
+  var ids = newSeq[int](src.schema.nFields)
+  for i in 0 ..< ids.len: ids[i] = i
+  src.newProjectedFiller(ids)
+
+proc columns*(src: ArrowScan): seq[Column] = src.cols
+
+proc cardinality*(src: ArrowScan): Cardinality =
+  knownCardinality(src.totalRows.int, true)
+
+proc newArrowSource*(batch: RecordBatch, conn: Connection): ArrowScan =
+  ## Lazy view source over a single RecordBatch: registration converts only the
+  ## schema and an empty slice; each scan converts one window at a time.
+  makeArrowScan(batch.schema, @[batch], conn)
+
+proc newArrowSource*(table: ArrowTable, conn: Connection): ArrowScan =
+  ## Lazy view source over an ArrowTable. Registration keeps only the narrow
+  ## batch references, the converted schema and empty-slice column metadata.
+  var batches = newSeq[RecordBatch]()
+  let reader = newRecordBatchReader(table)
+  for batch in reader.batches:
+    batches.add batch
+  makeArrowScan(table.schema, batches, conn)
 
 # ---------------------------------------------------------------------------
 # Constructors
