@@ -397,6 +397,15 @@ Debug tests run with AddressSanitizer where the platform supports it. The cookbo
 needs PCRE1 on Linux (`libpcre3` on Ubuntu 24.04). The `justfile` documents more
 options, and [BENCHMARKING.md](BENCHMARKING.md) explains the benchmarks.
 
+### Releasing
+
+1. In a pull request, set `version` in `nimdrake.nimble` and move the entries under
+   "Unreleased" in [CHANGELOG.md](CHANGELOG.md) to a section for that version.
+2. When it is merged and CI on `main` is green, run `just release` to check
+   everything and preview the notes.
+3. Run `just release publish`. It creates the `v` tag and the GitHub release, and
+   checks that Nimble can install the new version.
+
 ## License
 
 NimDrake is released under the [MIT License](LICENSE).
