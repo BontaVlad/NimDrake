@@ -326,6 +326,65 @@ docs:
 checkdocs:
     nim r --hints:off tools/checkdocs.nim
 
+# `just release` checks origin/main and previews the notes, so local changes do
+# not matter. `just release publish` also creates the tag and the GitHub release
+# and installs the new version as a user would. See "Releasing" in README.md.
+#
+# Check that main can be released, or publish it with `just release publish`.
+release action="check":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    fail() { echo "error: $*" >&2; exit 1; }
+    [[ "{{action}}" == "check" || "{{action}}" == "publish" ]] ||
+        fail "unknown action '{{action}}', use check or publish"
+
+    git fetch -q --tags origin main
+    commit="$(git rev-parse origin/main)"
+    version="$(git show "$commit:nimdrake.nimble" | sed -n 's/^version *= *"\(.*\)"/\1/p')"
+    [[ -n "$version" ]] || fail "no version in nimdrake.nimble"
+    tag="v$version"
+    [[ -z "$(git tag --list "$tag")" ]] ||
+        fail "$tag already exists; raise the version in nimdrake.nimble"
+
+    # A release needs its own changelog section, and nothing left unreleased.
+    section() {
+        git show "$commit:CHANGELOG.md" | awk -v heading="## [$1]" '
+            /^## \[/ { found = index($0, heading) == 1; next } found'
+    }
+    [[ -n "$(section "$version" | tr -d '[:space:]')" ]] ||
+        fail "CHANGELOG.md has no section for $version"
+    [[ -z "$(section Unreleased | tr -d '[:space:]')" ]] ||
+        fail "CHANGELOG.md still has entries under Unreleased"
+
+    # Workflows skip commits that do not touch their files, so the newest run
+    # on main is the one that covers this commit.
+    for workflow in Tests Docs; do
+        state="$(gh run list --branch main --workflow "$workflow" --limit 1 \
+            --json status,conclusion --jq '.[0] | "\(.status) \(.conclusion)"')"
+        [[ "$state" == "completed success" ]] ||
+            fail "the last $workflow run on main is not green ($state)"
+    done
+
+    echo "Ready: $tag from ${commit:0:7}, Tests and Docs are green."
+    if [[ "{{action}}" == "check" ]]; then
+        echo; section "$version"
+        echo "GitHub adds the merged pull requests. To publish: just release publish"
+        exit 0
+    fi
+
+    section "$version" | gh release create "$tag" --target "$commit" \
+        --title "$tag" --notes-file - --generate-notes
+
+    mkdir -p nimcache
+    dir="$(mktemp -d "$PWD/nimcache/release.XXXXXX")"
+    trap 'rm -rf "$dir"' EXIT
+    url="$(gh repo view --json url --jq .url)"
+    (cd "$dir" && nimble --nimbleDir:"$dir" install -y "$url@$version") > "$dir/log" 2>&1 ||
+        { tail -20 "$dir/log" >&2; fail "$tag is published, but installing it failed"; }
+    compgen -G "$dir/pkgs2/nimdrake-$version-*" > /dev/null ||
+        fail "$tag is published, but nimble installed another version"
+    echo "Published $tag and installed it from $url."
+
 # Remove all build artifacts.
 clean:
     rm -rf nimcache coverage coverage.info
