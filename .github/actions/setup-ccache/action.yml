@@ -27,7 +27,7 @@ runs:
   steps:
     - name: Restore ccache
       id: restore
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: .ccache
         key: ${{ runner.os }}-ccache-${{ github.job }}-${{ inputs.variant }}-${{ hashFiles('src/**/*.nim', 'tests/**/*.nim', '*.nimble', 'config.nims', 'justfile') }}
@@ -64,7 +64,7 @@ runs:
         } >> "$GITHUB_ENV"
         echo "$RUNNER_TEMP/ccache-bin" >> "$GITHUB_PATH"
 
-    # The msys2 shell puts /mingw64/bin before GITHUB_PATH, so steps have to
+    # The msys2 shell puts /ucrt64/bin before GITHUB_PATH, so steps have to
     # `export PATH="$CCACHE_BIN:$PATH"` themselves.
     - name: Prepare ccache (Windows)
       if: runner.os == 'Windows'

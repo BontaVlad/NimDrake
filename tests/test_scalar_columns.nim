@@ -1,5 +1,4 @@
 import std/strutils
-import std/os
 import unittest2
 import ../src/[database, query, scalar_columns, types, qresult, exceptions,
                 ffi]

@@ -13,6 +13,13 @@ proc insertThenReturn(con: Connection): int =
     con.execute("INSERT INTO t VALUES (1)")
     return 7
 
+# A proc, because a literal `raise` directly inside `expect` makes the rest of
+# unittest2's `expect` body unreachable, which the compiler warns about.
+proc insertThenRaise(con: Connection) =
+  con.transaction:
+    con.execute("INSERT INTO t VALUES (1)")
+    raise newException(ValueError, "boom")
+
 suite "transaction":
   test "commits when the block finishes":
     let con = setup()
@@ -23,9 +30,7 @@ suite "transaction":
   test "rolls back and re-raises when the block ends in raise":
     let con = setup()
     expect ValueError:
-      con.transaction:
-        con.execute("INSERT INTO t VALUES (1)")
-        raise newException(ValueError, "boom")
+      insertThenRaise(con)
     check con.count == 0
     # The connection is back in autocommit mode: a new transaction works.
     con.transaction:
