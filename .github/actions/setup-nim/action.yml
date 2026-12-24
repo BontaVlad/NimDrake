@@ -22,9 +22,9 @@ runs:
       uses: actions/cache@v4
       with:
         path: ~/.nimble
-        key: ${{ runner.os }}-nimble-${{ github.job }}-${{ hashFiles('*.nimble') }}
+        key: ${{ runner.os }}${{ runner.os == 'macOS' && format('-{0}', runner.arch) || '' }}-nimble-${{ github.job }}-${{ hashFiles('*.nimble') }}
         restore-keys: |
-          ${{ runner.os }}-nimble-${{ github.job }}-
+          ${{ runner.os }}${{ runner.os == 'macOS' && format('-{0}', runner.arch) || '' }}-nimble-${{ github.job }}-
 
     # nim-lang.org has no macOS binaries, so the action below compiles Nim,
     # which takes about 9 minutes. Keep the result.
