@@ -1,5 +1,5 @@
 import unittest2
-import std/[strutils, tables, math, times, options]
+import std/[strutils, tables, times, options]
 import ../src/[database, query, qresult, codec, table, types, nested, display]
 
 suite "QResult zero-copy API":
