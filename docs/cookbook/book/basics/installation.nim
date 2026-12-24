@@ -8,21 +8,24 @@ nbText: """
 # Installation
 
 Install NimDrake, make the native DuckDB library available, and run a first
-query. NimDrake requires Nim 2.0 or later.
+query. NimDrake requires Nim 2.2.6 or later.
 
 ## Install the package
 
-Install NimDrake with Nimble:
+NimDrake is not in the Nimble package list yet, so install it from its address:
 
 ```bash
-nimble install nimdrake
+nimble install https://github.com/BontaVlad/NimDrake
 ```
+
+In a project, add `requires "https://github.com/BontaVlad/NimDrake"` to your `.nimble`
+file instead.
 
 The install task downloads the supported DuckDB release for your platform and
 checks it with a fixed SHA-256 digest before extraction. It supports Linux
 (amd64, arm64), macOS (universal), and Windows (amd64, arm64).
 
-NimDrake stores the library and `duckdb.h` under its `src/include` directory.
+NimDrake stores the library and `duckdb.h` in the `include` directory of the installed package.
 The FFI module adds that directory to the linker and runtime search paths.
 """
 
@@ -88,16 +91,24 @@ SQL.
 nbText: """
 ## Install optional features
 
-Use Nimble's declarative parser to select a feature:
+Each optional feature needs one more package and one define. For Arrow, add this
+to your `.nimble` file:
 
-```bash
-nimble install nimdrake --parser:declarative --features:arrow
-nimble install nimdrake --parser:declarative --features:tensor
+```nim
+requires "https://github.com/BontaVlad/NimDrake", "narrow >= 0.1.0"
 ```
 
+and this to a `config.nims` next to it:
+
+```nim
+switch("define", "features.nimdrake.arrow")
+```
+
+For Arraymancer, use `"arraymancer >= 0.7.33"` and `features.nimdrake.tensor`.
+
 The `arrow` feature also needs `arrow-glib`, `arrow-dataset-glib`, and
-`parquet-glib`, all found by `pkg-config`. The `tensor` feature installs
-Arraymancer and adds `registerTensor`.
+`parquet-glib`, all found by `pkg-config`. The `tensor` feature adds
+`registerTensor`.
 
 Enable only the features you use. Each one adds compile-time and native
 dependencies.
@@ -106,10 +117,11 @@ dependencies.
 nbText: """
 ## Build the cookbook and tests
 
-Install the `dev` feature when you work on NimDrake itself:
+To work on NimDrake itself, clone the repository and run in it:
 
 ```bash
-nimble install nimdrake --parser:declarative --features:dev
+nimble install --depsOnly
+just fetch-lib
 just test
 just cookbook
 ```
