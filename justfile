@@ -73,11 +73,9 @@ test cores="1" features="" durations="":
         fi
         local start end rc=0
         start=$(date +%s.%N)
-        # --warning:ImplicitCyclicImport: Nim 2.4 deprecates import cycles that
-        # are not annotated with {.cyclic.}.
         ASAN_OPTIONS="$ASAN" LSAN_OPTIONS="$LSAN" \
             nim c -r --verbosity:0 --hints:off --mm:{{mm}} --ic:{{ic}} \
-            --warning:ImplicitCyclicImport:on --excessiveStackTrace:on \
+            --excessiveStackTrace:on \
             $BUILD $FLAG $SAN \
             --nimcache:"$OUT/$n/cache" \
             -o:"$OUT/$n/$n$EXEEXT" "$f" || rc=$?

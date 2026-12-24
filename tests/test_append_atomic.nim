@@ -51,11 +51,14 @@ proc twoNimProducer(
   emit(@[NimValue(kind: nvInt, intVal: 1'i64)])
   emit(@[NimValue(kind: nvInt, intVal: 2'i64)])
 
+proc rollBack() =
+  raise newException(ValueError, "roll back")
+
 template rolledBack(con: Connection, body: untyped) =
   expect ValueError:
     con.transaction:
       body
-      raise newException(ValueError, "roll back")
+      rollBack()
 
 suite "appendRows atomicity":
   test "seq duplicate key in last of 300000 rows leaves zero rows":

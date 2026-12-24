@@ -1,4 +1,4 @@
-import std/[hashes, strutils, times]
+import std/[strutils, times]
 import unittest2
 import ../src/nimdrake
 

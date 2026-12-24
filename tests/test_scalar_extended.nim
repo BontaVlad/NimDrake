@@ -257,3 +257,17 @@ test "varargs[string] parameter":
   check con.value(string,
     "SELECT joinAll('-', 'a', 'bb', 'longer than twelve bytes')") ==
     "a-bb-longer than twelve bytes"
+
+proc borrowedLen(s: DuckStringRef): int64 = s.len.int64
+proc borrowedLenOr(s: Option[DuckStringRef]): int64 =
+  if s.isSome: s.get.len.int64 else: -1
+
+test "DuckStringRef parameters, plain and Option":
+  let con = newDatabase().connect()
+  con.registerScalar(borrowedLen)
+  con.registerScalar(borrowedLenOr)
+  check con.value(int64, "SELECT borrowedLen('abc')") == 3
+  check con.value(int64, "SELECT borrowedLen('longer than twelve bytes')") == 24
+  check con.value(int64, "SELECT count(borrowedLen(NULL::VARCHAR))") == 0
+  check con.value(int64, "SELECT borrowedLenOr('abc')") == 3
+  check con.value(int64, "SELECT borrowedLenOr(NULL::VARCHAR)") == -1
