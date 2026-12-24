@@ -84,8 +84,8 @@ south: 80.0
 | macOS | Intel and Apple Silicon |
 | Windows | amd64, arm64 |
 
-CI runs the test suite with both DuckDB versions on Linux, macOS (Intel), and
-Windows (amd64).
+CI runs the test suite with both DuckDB versions on Linux and Windows (amd64).
+The macOS jobs are paused until GitHub has enough Mac runners again.
 
 NimDrake is not in the Nimble package list yet, so install it from its address:
 

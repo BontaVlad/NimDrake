@@ -36,11 +36,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Intel Macs: GitHub is short of ARM Macs (macos-latest) and drops jobs
-        # that wait too long for one.
+        # macOS is paused, not dropped: GitHub is short of Macs (ARM and Intel)
+        # and cancels jobs that wait too long for one. Add `macos-latest` back
+        # here and in `consumer` when they start again.
         os:
           - ubuntu-24.04
-          - macos-15-intel
           - windows-latest
         duckdb:
           - '1.5.4'
@@ -147,7 +147,6 @@ jobs:
       matrix:
         os:
           - ubuntu-24.04
-          - macos-15-intel
           - windows-latest
     env:
       NIMBLE_USE_SYSTEM_NIM: "1"
