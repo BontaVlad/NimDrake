@@ -19,7 +19,7 @@ runs:
   steps:
     # Each job installs different packages, so each has its own cache.
     - name: Cache Nimble packages
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: ~/.nimble
         key: ${{ runner.os }}${{ runner.os == 'macOS' && format('-{0}', runner.arch) || '' }}-nimble-${{ github.job }}-${{ hashFiles('*.nimble') }}
@@ -43,7 +43,7 @@ runs:
     - name: Restore Nim (macOS)
       if: runner.os == 'macOS'
       id: nim-cache
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: .nim_runtime
         key: macOS-${{ runner.arch }}-nim-${{ steps.nim-version.outputs.version }}
@@ -70,7 +70,7 @@ runs:
     # Saved right away, so a failing test does not throw the build away.
     - name: Save Nim (macOS)
       if: runner.os == 'macOS' && steps.nim-cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: .nim_runtime
         key: macOS-${{ runner.arch }}-nim-${{ steps.nim-version.outputs.version }}

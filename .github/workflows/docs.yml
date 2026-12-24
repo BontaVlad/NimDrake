@@ -35,7 +35,7 @@ jobs:
     env:
       NIMBLE_USE_SYSTEM_NIM: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Arrow GLib
         uses: ./.github/actions/install-arrow
@@ -68,14 +68,14 @@ jobs:
           nimble install -y --useSystemNim --parser:declarative --features:arrow
 
       - name: Install just
-        uses: extractions/setup-just@v2
+        uses: extractions/setup-just@v4
 
       - name: Build cookbook with Arrow (runs every snippet)
         run: just cookbook-arrow
 
       - name: Save ccache
         if: ${{ !cancelled() && steps.ccache.outputs.key != '' && steps.ccache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .ccache
           key: ${{ steps.ccache.outputs.key }}
@@ -90,9 +90,9 @@ jobs:
       - name: Enforce doc-comment coverage
         run: nim r --hints:off tools/checkdocs.nim
 
-      - uses: actions/configure-pages@v4
+      - uses: actions/configure-pages@v6
 
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: docs
 
@@ -106,4 +106,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
