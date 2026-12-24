@@ -10,7 +10,7 @@ import terminaltables
 import nint128
 import uuid4
 
-import /[ffi, qresult, types, codec, complex]
+import /[ffi, qresult, types, codec, nested]
 
 const
   clipWidth = 20
@@ -52,8 +52,14 @@ proc renderCell*(cv: ColumnView, i: int): string =
     result = $cast[ptr UncheckedArray[float32]](cv.data)[i]
   of DuckType.Double:
     result = $cast[ptr UncheckedArray[float64]](cv.data)[i]
-  of DuckType.Varchar, DuckType.Bit:
+  of DuckType.Varchar:
     result = decodeDuckString(addr cast[ptr UncheckedArray[duckdb_string_t]](cv.data)[i])
+  of DuckType.Bit:
+    result = decodeDuckBit(addr cast[ptr UncheckedArray[duckdb_string_t]](cv.data)[i])
+  of DuckType.Bignum:
+    result = decodeDuckBignum(addr cast[ptr UncheckedArray[duckdb_string_t]](cv.data)[i])
+  of DuckType.Variant:
+    result = variantPlaceholder
   of DuckType.HugeInt:
     result = $fromHugeInt(cast[ptr UncheckedArray[duckdb_hugeint]](cv.data)[i])
   of DuckType.UHugeInt:
@@ -66,8 +72,13 @@ proc renderCell*(cv: ColumnView, i: int): string =
   else:
     # Temporal, enum, blob, and nested (LIST/STRUCT/MAP/ARRAY/UNION) cells go
     # through the owned `NimValue` materializer; long nested values are
-    # clipped so one cell cannot blow up the preview width.
-    result = clipStr($cv.toNimValue(i), nestedClipWidth)
+    # clipped so one cell cannot blow up the preview width. A type with no
+    # materializer yet still renders as a placeholder instead of failing the
+    # whole preview.
+    try:
+      result = clipStr($cv.toNimValue(i), nestedClipWidth)
+    except ValueError:
+      result = "<" & $cv.kind & ">"
 
 proc show*(q: QResult[Materialized], maxRows = 20): string =
   ## Pretty-prints at most `maxRows` rows as an aligned Unicode table; column
@@ -165,7 +176,8 @@ proc toJsonValue(v: NimValue): JsonNode =
     result = newJObject()
     result[v.memberName] = toJsonValue(v.memberVal[])
   of nvEnum, nvUUID, nvTimestamp, nvTimestampS, nvTimestampMs, nvTimestampNs,
-      nvDate, nvTime, nvTimeTz, nvTimestampTz, nvInterval, nvDecimal, nvBlob:
+      nvDate, nvTime, nvTimeTz, nvTimestampTz, nvTimestampTzNs, nvInterval,
+      nvDecimal, nvBlob:
     result = newJString($v)
 
 proc toJson*(q: QResult[Materialized]): JsonNode =
@@ -184,7 +196,11 @@ proc toJson*(q: QResult[Materialized]): JsonNode =
     for ri in 0 ..< chunk.len:
       var obj = newJObject()
       for ci in 0 ..< ncols:
-        obj[q.meta.columns[ci].name] = toJsonValue(cvs[ci].toNimValue(ri))
+        let key = q.meta.columns[ci].name
+        try:
+          obj[key] = toJsonValue(cvs[ci].toNimValue(ri))
+        except ValueError:
+          obj[key] = newJString("<" & $cvs[ci].kind & ">")
       result.add obj
 
 proc csvField(field: string, sep: char): string =
@@ -213,11 +229,14 @@ proc csvCell(cv: ColumnView, i: int): string =
     return ""
   const scalarKinds = {DuckType.Boolean} + DuckIntegerKind + DuckFloatKind +
     DuckStringKind + {DuckType.HugeInt, DuckType.UHugeInt, DuckType.Decimal,
-    DuckType.UUID}
+    DuckType.UUID, DuckType.Bignum, DuckType.Variant}
   if cv.kind in scalarKinds:
-    renderCell(cv, i)
+    result = renderCell(cv, i)
   else:
-    $cv.toNimValue(i)
+    try:
+      result = $cv.toNimValue(i)
+    except ValueError:
+      result = "<" & $cv.kind & ">"
 
 proc toCsv*(q: QResult[Materialized], header = true, sep = ','): string =
   ## Formats `q` as RFC 4180 CSV text with `sep` between columns and `\n`

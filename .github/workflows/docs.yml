@@ -28,33 +28,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Built on macOS so the Arrow cookbook chapter runs and its output is
-  # published: Homebrew ships a current apache-arrow-glib, while Ubuntu runners
-  # lack the GLib 2.86 that narrow needs (see the `arrow` job in tests.yml).
+  # Built on Ubuntu 26.04, the first with the GLib 2.86 that narrow needs, so
+  # the Arrow cookbook chapter runs too and its output is published.
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-26.04
     env:
       NIMBLE_USE_SYSTEM_NIM: "1"
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Arrow GLib and PCRE
+      - name: Install Arrow GLib
+        uses: ./.github/actions/install-arrow
+
+      # nimib loads PCRE 1 at run time. Ubuntu 26.04 dropped it; the package of
+      # 24.04 depends on nothing but libc.
+      - name: Install PCRE
         run: |
-          brew install apache-arrow-glib pkg-config pcre
-          echo "PKG_CONFIG_PATH=$(brew --prefix libffi)/lib/pkgconfig" >> "$GITHUB_ENV"
-          # nimib loads libpcre at runtime; Homebrew's lib dir is not on the
-          # default dyld search path on Apple Silicon.
-          echo "DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix)/lib:/usr/local/lib:/usr/lib" >> "$GITHUB_ENV"
+          deb="$RUNNER_TEMP/libpcre3.deb"
+          curl -fsSL --retry 3 -o "$deb" \
+            http://archive.ubuntu.com/ubuntu/pool/universe/p/pcre3/libpcre3_8.39-15build1_amd64.deb
+          echo "62b2ea8d178a59495df00b777660377e0fb8d716be3fc552439796f77f515d43  $deb" | sha256sum -c
+          sudo apt-get install -y -q "$deb"
 
       - name: Install DuckDB
         uses: ./.github/actions/install-duckdb
-        with:
-          cache-suffix: docs
 
       - name: Setup Nim
         uses: ./.github/actions/setup-nim
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup ccache
+        id: ccache
+        uses: ./.github/actions/setup-ccache
 
       - name: Install cookbook dependencies
         run: |
@@ -66,6 +72,13 @@ jobs:
 
       - name: Build cookbook with Arrow (runs every snippet)
         run: just cookbook-arrow
+
+      - name: Save ccache
+        if: ${{ !cancelled() && steps.ccache.outputs.key != '' && steps.ccache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.ccache.outputs.key }}
 
       - name: Generate API docs
         run: |

@@ -1,0 +1,89 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- Zero-copy query results (`QResult`) with typed column views, streaming
+  execution, `DataChunk`/`Vector` helpers and a `DataFrame` conversion.
+- High-level helpers for queries, schema inspection, extensions and
+  connections, plus a compile-time query DSL and transactions.
+- Struct mapping between Nim objects and DuckDB composite types, including
+  `createType`, enum/union/alias support and chunk-wise row decoding.
+- User-defined scalar functions, aggregate functions, table functions,
+  replacement scans and table scans.
+- Optional Arrow support through `narrow` and optional Arraymancer tensor
+  registration through `registerTensor`.
+- Automatic download and SHA-256 verification of the DuckDB native library at
+  `nimble install` time, with support for DuckDB 1.5.4 and 2.0.1
+  (`DUCKDB_VERSION`).
+- `executeMany`, `executeScript` and the `statements` iterator for running one
+  statement over many rows and scripts with several statements.
+- `profile` and `withProfiling` to read DuckDB's query profile as a tree.
+- `registerCast` for custom casts between DuckDB types.
+- `registerScalarColumns` for scalar functions that work on whole column
+  vectors.
+- Scalar functions accept and return enums, decimals, sequences and objects,
+  take a variable number of arguments (`openArray[T]` as the last parameter),
+  and can share one SQL name through `registerScalarOverloads`.
+- `registerCopyTo` and `registerCopyFrom` for custom `COPY` file formats.
+- `newArrowSource` registers Arrow data and converts it only as it is scanned.
+- `statementCacheSize` and `clearStatementCache`: an opt-in, per-connection
+  cache of prepared statements for SQL that runs repeatedly with arguments.
+- Reading and displaying `BIT`, `BIGNUM`, `TIME_NS` and `GEOMETRY` values.
+  `VARIANT` columns show a placeholder; cast them to `JSON` or `VARCHAR` in SQL.
+- Cookbook and API documentation, plus CI on Linux, macOS and Windows covering
+  the test suite, docs and the Arrow feature.
+
+### Changed
+
+- Nim 2.2.6 or newer is required.
+- A wrong number of query arguments raises `ValueError` ("expected N arguments,
+  got M") instead of `OperationError`.
+- `appendRows` inserts all rows or none: an error part-way no longer leaves the
+  earlier rows in the table.
+- The `complex` module is now called `nested`, because it hid Nim's own
+  `std/complex` from other packages. `import nimdrake` is not affected.
+- Registered Nim sequences are scanned by several threads at once.
+- Reading timestamps is about 4 times faster and reading decimals about 12 times
+  faster.
+- `appendRows` writes plain objects column by column when the table columns match
+  the field types, which is about 1.5 times faster for large inputs.
+- NimDrake is installed as a library only; no executable is installed.
+- `Database` handles can now be shared safely between threads.
+- Nim 2.4 builds register DuckDB worker threads with Nim's allocator and
+  support debug/release and ORC/ARC allocator configurations.
+- The vendored DuckDB lookup falls back to a system installation when no
+  library is present under `src/include/`.
+- Arrow GLib linking is delegated to `narrow`.
+
+### Fixed
+
+- Index errors and other defects raised inside user-defined functions become
+  DuckDB errors instead of ending the process.
+- Arguments from an earlier execution no longer leak into the next one when a
+  prepared statement is reused.
+- `TIMETZ`, `TIMESTAMPTZ` and `TIMESTAMPTZ_NS` columns can be read as
+  `ZonedTime`; nanosecond values out of range raise `ValueError`.
+- Writing `BIT` values uses DuckDB's storage format; an empty or malformed bit
+  string raises `ValueError`.
+- `duckDecimal`, `sqlName` and `sqlDefault` field pragmas work on Nim 2.2.
+- `DecimalType` works on ARM, including Apple Silicon, instead of raising.
+- Installing on Windows from an MSYS2 shell downloads DuckDB correctly, and a
+  failed download prints its cause.
+- `sqlName` is respected when a struct value is read into an object.
+- Tensor registration works again, including for slices and transposed tensors.
+- Asserts and test failures now fail the build; NULL string and blob cells
+  read as empty instead of dereferencing garbage.
+- UUID byte order, `TIMESTAMPTZ` UTC conversion and other temporal codecs.
+- Blob and time user-defined function paths.
+- Memory leaks, double-destroy bugs, move-only result types and error paths
+  that freed handles still held by the caller.
+- ORC finalizers releasing managed fields, Arrow export ownership and empty
+  Arrow tables keeping their columns.
+- Windows test execution and MSYS2 prefix detection.

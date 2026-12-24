@@ -3,6 +3,16 @@ import std/[tables, os]
 import utils
 import ../src/[ffi, types, database, config, query, qresult, exceptions, scalar_functions]
 
+suite "DuckDB library":
+  test "the linked library is the version the build asked for":
+    # CI sets DUCKDB_VERSION per job; without it any supported version is fine.
+    let wanted = getEnv("DUCKDB_VERSION")
+    let linked = $duckdb_library_version()
+    if wanted.len > 0:
+      check linked == "v" & wanted
+    else:
+      check linked.len > 0
+
 suite "Database settings":
 
   test "Settings before database init with setConfig":

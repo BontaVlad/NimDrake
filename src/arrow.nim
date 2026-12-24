@@ -106,7 +106,7 @@ iterator toArrowStream*(
   ## Yields each chunk of `qrs` as a narrow `RecordBatch` using the given
   ## export options and schema.
   while true:
-    let raw = duckdb_fetch_chunk(qrs.handle.raw)
+    let raw = nextChunk(qrs.handle.raw)
     if raw == nil: break
     let chunk = newDataChunk(raw, qrs.meta)
     let aArray = newArrowArray(options, chunk)

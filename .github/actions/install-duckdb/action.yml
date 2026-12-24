@@ -1,11 +1,11 @@
 name: 'Install DuckDB'
-description: 'Download, cache, and install libduckdb (v1.5.4) for the current OS'
+description: 'Download, cache, and install libduckdb for the current OS'
 
 inputs:
-  cache-suffix:
-    description: 'Suffix for cache keys so tests/docs use distinct entries'
+  version:
+    description: 'DuckDB version to install (1.5.4 or 2.0.1)'
     required: false
-    default: 'default'
+    default: '1.5.4'
   msys2-shell:
     description: 'Use the msys2 shell for commands (Windows only)'
     required: false
@@ -20,9 +20,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: src/include
-        key: Linux-duckdb-v1.5.4-${{ inputs.cache-suffix }}-${{ hashFiles('justfile') }}
-        restore-keys: |
-          Linux-duckdb-v1.5.4-
+        key: Linux-duckdb-v${{ inputs.version }}
 
     - name: Cache DuckDB (macOS — extracted zip)
       if: runner.os == 'macOS'
@@ -30,9 +28,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: .duckdb-cache
-        key: macOs-duckdb-v1.5.4-${{ inputs.cache-suffix }}
-        restore-keys: |
-          macOs-duckdb-v1.5.4-
+        key: macOs-duckdb-v${{ inputs.version }}
 
     - name: Cache DuckDB (Windows — extracted zip)
       if: runner.os == 'Windows'
@@ -40,19 +36,29 @@ runs:
       uses: actions/cache@v4
       with:
         path: .duckdb-cache
-        key: Windows-duckdb-v1.5.4-${{ inputs.cache-suffix }}
-        restore-keys: |
-          Windows-duckdb-v1.5.4-
+        key: Windows-duckdb-v${{ inputs.version }}
 
     - name: Vendor DuckDB (Linux)
       if: steps.cache-duckdb-linux.outputs.cache-hit != 'true' && runner.os == 'Linux'
       shell: bash
       run: |
         set -euo pipefail
-        D="src/include"; V="v1.5.4"; A="libduckdb-linux-amd64.zip"
+        D="src/include"; V="v${{ inputs.version }}"
+        if [ "${{ inputs.version }}" = "1.5.4" ]; then
+          A="libduckdb-linux-amd64.zip"
+        else
+          A="duckdb-shared-libs-linux-amd64.tar.gz"
+        fi
         T="$(mktemp -d)"; mkdir -p "$D"
         wget -q "https://github.com/duckdb/duckdb/releases/download/$V/$A" -O "$T/$A"
-        unzip -o "$T/$A" -d "$T/x"; cp "$T/x/libduckdb.so" "$D/"; cp "$T/x/duckdb.h" "$D/"
+        mkdir -p "$T/x"
+        if [[ "$A" == *.zip ]]; then
+          unzip -o "$T/$A" -d "$T/x"
+        else
+          tar -xzf "$T/$A" -C "$T/x"
+        fi
+        cp "$T/x/libduckdb.so" "$D/"; cp "$T/x/duckdb.h" "$D/"
+        echo "${{ inputs.version }}" > "$D/duckdb.version"
         rm -rf "$T"; echo "Vendored libduckdb to $D/"; ls -la "$D/"
 
     - name: Download & extract DuckDB (macOS)
@@ -60,8 +66,17 @@ runs:
       shell: bash
       run: |
         mkdir -p .duckdb-cache
-        wget -q https://github.com/duckdb/duckdb/releases/download/v1.5.4/libduckdb-osx-universal.zip -O .duckdb-cache/libduckdb.zip
-        unzip -o .duckdb-cache/libduckdb.zip -d .duckdb-cache/
+        if [ "${{ inputs.version }}" = "1.5.4" ]; then
+          A="libduckdb-osx-universal.zip"
+        else
+          A="duckdb-shared-libs-osx-universal.tar.gz"
+        fi
+        wget -q "https://github.com/duckdb/duckdb/releases/download/v${{ inputs.version }}/$A" -O ".duckdb-cache/$A"
+        if [[ "$A" == *.zip ]]; then
+          unzip -o ".duckdb-cache/$A" -d .duckdb-cache/
+        else
+          tar -xzf ".duckdb-cache/$A" -C .duckdb-cache/
+        fi
 
     - name: Install DuckDB (macOS)
       if: runner.os == 'macOS'
@@ -76,8 +91,17 @@ runs:
       shell: ${{ inputs.msys2-shell == 'true' && 'msys2 {0}' || 'bash' }}
       run: |
         mkdir -p .duckdb-cache
-        curl -sL -o .duckdb-cache/libduckdb.zip https://github.com/duckdb/duckdb/releases/download/v1.5.4/libduckdb-windows-amd64.zip
-        unzip -o .duckdb-cache/libduckdb.zip -d .duckdb-cache/
+        if [ "${{ inputs.version }}" = "1.5.4" ]; then
+          A="libduckdb-windows-amd64.zip"
+        else
+          A="duckdb-shared-libs-windows-amd64.tar.gz"
+        fi
+        curl -sL -o ".duckdb-cache/$A" "https://github.com/duckdb/duckdb/releases/download/v${{ inputs.version }}/$A"
+        if [[ "$A" == *.zip ]]; then
+          unzip -o ".duckdb-cache/$A" -d .duckdb-cache/
+        else
+          tar -xzf ".duckdb-cache/$A" -C .duckdb-cache/
+        fi
 
     - name: Install DuckDB (Windows)
       if: runner.os == 'Windows'

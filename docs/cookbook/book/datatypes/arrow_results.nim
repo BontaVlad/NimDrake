@@ -13,13 +13,8 @@ nbText: """
 NimDrake can export query results as Apache Arrow record batches or tables
 through the Arrow C Data Interface and the
 [`narrow`](https://github.com/BontaVlad/narrow) package. This is an optional
-feature. Install it with the `arrow` feature, or pass
-`-d:features.nimdrake.arrow` when building from source, and import both
-packages:
-
-```bash
-nimble install nimdrake --parser:declarative --features:arrow
-```
+feature: turn it on as described in
+[Installation](../basics/installation.html), then import both packages:
 
 ```nim
 import nimdrake

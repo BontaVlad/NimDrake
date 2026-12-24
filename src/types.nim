@@ -12,7 +12,7 @@
 ## .. note:: `Timestamp` (a distinct `DateTime`) is UTC-based; there is no
 ##   timezone stored, matching DuckDB's `TIMESTAMP` (as opposed to
 ##   `TIMESTAMP WITH TIME ZONE`, carried as `ZonedTime`).
-import std/[times]
+import std/[times, dynlib]
 import nint128
 import uuid4
 
@@ -75,6 +75,8 @@ type
     TimeNs = enum_DUCKDB_TYPE.DUCKDB_TYPE_TIME_NS
     Geometry = enum_DUCKDB_TYPE.DUCKDB_TYPE_GEOMETRY
     Variant = enum_DUCKDB_TYPE.DUCKDB_TYPE_VARIANT
+    TimestampTzNs = 42 ## `TIMESTAMPTZ_NS`, DuckDB 2.0 and newer. A literal,
+                       ## because the 1.x header has no name for it.
 
 const
   DuckIntegerKind* = { ## All integer kinds (signed and unsigned).
@@ -83,11 +85,12 @@ const
   }
   DuckFloatKind* = {DuckType.Float, DuckType.Double} ## 32- and 64-bit floats.
   DuckStringKind* = {DuckType.Varchar, DuckType.Bit} ## Text-like kinds.
-  DuckBlobKind* = {DuckType.Blob} ## Raw byte blobs.
+  DuckBlobKind* = {DuckType.Blob, DuckType.Geometry} ## Raw byte blobs;
+    ## `GEOMETRY` exposes its stored bytes (WKB) as a blob.
   DuckTemporalKind* = { ## Date/time kinds, including count `S`/`MS`/`NS` variants.
     DuckType.Timestamp, DuckType.TimestampS, DuckType.TimestampMs,
-    DuckType.TimestampNs, DuckType.Date, DuckType.Time, DuckType.TimeTz,
-    DuckType.TimestampTz,
+    DuckType.TimestampNs, DuckType.Date, DuckType.Time, DuckType.TimeNs,
+    DuckType.TimeTz, DuckType.TimestampTz, DuckType.TimestampTzNs,
   }
   DuckHugeKind* = {DuckType.HugeInt, DuckType.UHugeInt} ## 128-bit integers.
   DuckPrimitiveKind* = DuckIntegerKind + DuckFloatKind ## Fixed-width scalars.
@@ -352,10 +355,41 @@ proc newLogicalType*(i: duckdb_logical_type): LogicalType =
       result.enumLabels[k] = $cs
       duckdb_free(cast[pointer](cs))
 
+const NeedsTimestampTzNs = "TIMESTAMPTZ_NS needs DuckDB 2.0 or newer"
+
+type CreateTimestampTzNs =
+  proc (input: duckdb_timestamp_ns): duckdb_value {.cdecl, gcsafe, raises: [].}
+
+proc findCreateTimestampTzNs(): CreateTimestampTzNs =
+  # DuckDB 1.x has no such function, so importing it would stop every program
+  # from linking against 1.x. The library is already loaded; only look it up.
+  const libName =
+    when defined(windows): "duckdb.dll"
+    elif defined(macosx): "libduckdb.dylib"
+    else: "libduckdb.so"
+  for lib in [loadLib(), loadLib(libName)]:
+    if lib != nil:
+      let address = lib.symAddr("duckdb_create_timestamp_tz_ns")
+      if address != nil:
+        return cast[CreateTimestampTzNs](address)
+
+let createTimestampTzNs = findCreateTimestampTzNs()
+
+proc newTimestampTzNsValue*(nanos: int64): duckdb_value =
+  ## Builds a `TIMESTAMPTZ_NS` value from UTC nanoseconds since epoch; the
+  ## caller destroys it. Raises `OperationError` on DuckDB 1.x.
+  if createTimestampTzNs == nil:
+    raise newException(OperationError, NeedsTimestampTzNs)
+  createTimestampTzNs(duckdb_timestamp_ns(nanos: nanos))
+
 proc newLogicalType*(pt: DuckType): LogicalType =
   ## Builds a `LogicalType` for a plain (non-parameterized) `DuckType`.
+  ## Raises `OperationError` for `TimestampTzNs` on DuckDB 1.x.
   let tp = duckdb_type(pt.ord)
-  let handle = duckdb_create_logical_type(cast[enum_DUCKDB_TYPE](tp))
+  var handle = duckdb_create_logical_type(cast[enum_DUCKDB_TYPE](tp))
+  if pt == DuckType.TimestampTzNs and toDuckType(handle) != pt:
+    duckdb_destroy_logical_type(handle.addr)
+    raise newException(OperationError, NeedsTimestampTzNs)
   result = newLogicalType(handle)
 
 proc `$`*(ltp: LogicalType): string =

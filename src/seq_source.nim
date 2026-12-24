@@ -16,7 +16,7 @@
 import std/[macros, options, tables, times]
 import nint128
 import uuid4
-import /[ffi, types, qresult, codec, ddl]
+import /[ffi, types, qresult, codec, ddl, field_writers]
 import /compatibility/decimal_compat
 
 proc checkSeqField[F](name: static string) =
@@ -41,63 +41,14 @@ proc checkSeqField[F](name: static string) =
         "DecimalType, Uuid, Int128/UInt128, TimeInterval or seq[byte] fields, " &
         "or a custom TableSource.".}
 
-func seqFieldKind[T](): DuckType =
-  when T is Option:
-    seqFieldKind[typeof(default(T).get())]()
-  elif T is DecimalType:
-    DuckType.Decimal
-  elif T is enum:
-    DuckType.Enum
-  elif T is seq[byte]:
-    DuckType.Blob
-  else:
-    const k = toDuckType(T)
-    when k == DuckType.Invalid:
-      {.error: "register(seq): unsupported field type " & $T.}
-    else:
-      k
-
-template seqFieldDuckType*(T: typedesc): static DuckType =
-  ## The `DuckType` used to write a `register(seq)` field of type `T`.
-  const k = seqFieldKind[T]()
-  k
-
-proc writeScalarValue[kt: static DuckType, F](
-    w: var Vector[kt], row: int, val: F) {.inline.} =
-  when kt == DuckType.Timestamp:
-    when F is Timestamp:
-      requireInitialized(DateTime(val),
-        "register(seq): cannot scan an uninitialized Timestamp field value")
-      w[row] = val
-    elif F is DateTime:
-      requireInitialized(val,
-        "register(seq): cannot scan an uninitialized DateTime field value")
-      w[row] = Timestamp(val)
-    else:
-      w[row] = val
-  elif kt == DuckType.BigInt and F is int:
-    w[row] = int64(val)
-  elif kt == DuckType.UBigInt and F is uint:
-    w[row] = uint64(val)
-  elif kt == DuckType.Enum:
-    w[row] = uint(ord(val) - ord(low(F)))
-  else:
-    w[row] = val
-
-proc writeFieldValue[kt: static DuckType, F](
-    w: var Vector[kt], row: int, val: F) {.inline.} =
-  when F is Option:
-    if val.isSome:
-      writeScalarValue(w, row, val.get)
-    else:
-      w.setNull(row)
-  else:
-    writeScalarValue(w, row, val)
-
 type
   SeqSource*[T: object] = ref object ## A snapshot-backed `TableSource` over a
     ## `seq[T]`. Create one with `toSeqSource`.
     data: seq[T]
+
+  RangeFillFn* = proc(chunk: duckdb_data_chunk, first, last: int): int {.closure, gcsafe.} ## Writes
+    ## rows `first ..< last` of a source into `chunk` (starting at chunk row 0)
+    ## and returns the row count written.
 
 proc validateSeqFieldValue[F](val: F) {.inline.} =
   ## Rejects an uninitialized `DateTime`/`Timestamp` field (or `some` of one)
@@ -162,7 +113,7 @@ proc cardinality*[T: object](source: SeqSource[T]): Cardinality =
   ## Exact row count of the snapshot.
   knownCardinality(source.data.len)
 
-macro buildSeqFillFn(T: typedesc, source: typed, projectedIds: typed): untyped =
+macro buildSeqRangeFillFn(T: typedesc, source: typed, projectedIds: typed): untyped =
   var typeNode = getTypeInst(T)
   while typeNode.kind == nnkBracketExpr and typeNode.len == 2 and
       typeNode[0].kind == nnkSym and typeNode[0].strVal == "typeDesc":
@@ -194,24 +145,22 @@ macro buildSeqFillFn(T: typedesc, source: typed, projectedIds: typed): untyped =
 
   let srcSym = genSym(nskLet, "seqSrc")
   let projSym = genSym(nskLet, "seqProj")
-  let cursorSym = genSym(nskVar, "seqCursor")
-  let rowCountSym = ident"rowCount"
-  let chunkSym = ident"chunk"
+  let firstSym = genSym(nskParam, "first")
+  let lastSym = genSym(nskParam, "last")
+  let rowCountSym = genSym(nskLet, "rowCount")
+  let chunkSym = genSym(nskParam, "chunk")
 
   let dataExpr = newDotExpr(srcSym, ident"data")
-  let dataLen = newDotExpr(dataExpr, ident"len")
   let projLen = newDotExpr(projSym, ident"len")
 
   var body = newStmtList()
-  # if cursor >= src.data.len: return 0
+  # let rowCount = last - first
+  body.add newLetStmt(rowCountSym,
+    nnkInfix.newTree(ident"-", lastSym, firstSym))
   body.add nnkIfStmt.newTree(
     nnkElifBranch.newTree(
-      nnkInfix.newTree(ident">=", cursorSym, dataLen),
+      nnkInfix.newTree(ident"<=", rowCountSym, newLit 0),
       newStmtList(nnkReturnStmt.newTree(newLit 0))))
-  # let rowCount = min(src.data.len - cursor, VECTOR_SIZE)
-  body.add newLetStmt(rowCountSym, newCall(ident"min",
-    nnkInfix.newTree(ident"-", dataLen, cursorSym),
-    bindSym"VECTOR_SIZE"))
 
   let caseStmt = nnkCaseStmt.newTree(ident"fieldIdx")
   var buf = newStmtList()
@@ -232,7 +181,7 @@ macro buildSeqFillFn(T: typedesc, source: typed, projectedIds: typed): untyped =
       vecSym, rowCountSym))
     let fieldAccess = newDotExpr(
       nnkBracketExpr.newTree(dataExpr, nnkInfix.newTree(ident"+",
-        cursorSym, rSym)), ident(fieldName))
+        firstSym, rSym)), ident(fieldName))
     branch.add nnkForStmt.newTree(rSym,
       nnkInfix.newTree(ident"..<", newLit 0, rowCountSym),
       newCall(bindSym"writeFieldValue", wSym, rSym, fieldAccess))
@@ -247,24 +196,33 @@ macro buildSeqFillFn(T: typedesc, source: typed, projectedIds: typed): untyped =
   buf.add caseStmt
   body.add nnkForStmt.newTree(ident"outIdx",
     nnkInfix.newTree(ident"..<", newLit 0, projLen), buf)
-  body.add nnkAsgn.newTree(cursorSym,
-    nnkInfix.newTree(ident"+", cursorSym, rowCountSym))
   body.add rowCountSym
 
   let lam = newProc(
     name = newEmptyNode(),
-    params = @[bindSym"int",
-      newIdentDefs(chunkSym, bindSym"duckdb_data_chunk")],
+    params = @[
+      bindSym"int",
+      newIdentDefs(chunkSym, bindSym"duckdb_data_chunk"),
+      newIdentDefs(firstSym, bindSym"int"),
+      newIdentDefs(lastSym, bindSym"int"),
+    ],
     body = body,
     procType = nnkLambda,
     pragmas = nnkPragma.newTree(ident"closure", ident"gcsafe"))
 
   result = quote do:
     block:
-      var `cursorSym` = 0
       let `srcSym` = `source`
       let `projSym` = `projectedIds`
       `lam`
+
+proc newRangeProjectedFiller*[T: object](
+    source: SeqSource[T], projectedIds: seq[int]): RangeFillFn =
+  ## Returns a filler that writes rows `first ..< last` of `source` into a
+  ## chunk for the projected columns (output column `i` receives source column
+  ## `projectedIds[i]`). Only reads the snapshot, so it is safe to call from
+  ## several DuckDB worker threads at once.
+  buildSeqRangeFillFn(T, source, projectedIds)
 
 proc newProjectedFiller*[T: object](
     source: SeqSource[T], projectedIds: seq[int]): FillFn =
@@ -272,7 +230,15 @@ proc newProjectedFiller*[T: object](
   ## `projectedIds` (output column `i` receives source column
   ## `projectedIds[i]`). Each returned filler keeps its own cursor starting at
   ## row 0, so repeated and concurrent scans are independent.
-  buildSeqFillFn(T, source, projectedIds)
+  let rangeFill = source.newRangeProjectedFiller(projectedIds)
+  let totalRows = source.data.len
+  var cursor = 0
+  result = proc(chunk: duckdb_data_chunk): int {.closure, gcsafe.} =
+    if cursor >= totalRows:
+      return 0
+    let last = min(cursor + VECTOR_SIZE, totalRows)
+    result = rangeFill(chunk, cursor, last)
+    cursor = last
 
 proc newFiller*[T: object](source: SeqSource[T]): FillFn =
   ## Returns a fresh filler over every column of `source`.

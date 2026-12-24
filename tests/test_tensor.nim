@@ -1,14 +1,8 @@
 import unittest2
-# TODO: The tensor tests are disabled by default. Building with
-# `-d:features.nimdrake.tensor` currently fails to compile because
-# arraymancer's transitive dependency nimblas 0.3.1 references the
-# `Complex32`/`Complex64` types without importing std/complex (Nim 2.2+
-# removed the implicit alias). Fix requires pinning/updating nimblas
-# or adding an import shim — outside NimDrake scope. To run once fixed:
-#   nim c -d:features.nimdrake.tensor tests/test_tensor.nim
+# Needs Arraymancer: nim c -r -d:features.nimdrake.tensor tests/test_tensor.nim
 when defined(features.nimdrake.tensor):
   import arraymancer
-  import ../src/[ffi, database, qresult, query, types, table_scan]
+  import ../src/[ffi, database, qresult, query, types, table_scan, fetch]
   import ../src/compatibility/tensor_table
 
   suite "Tensor table registration":
@@ -37,6 +31,19 @@ when defined(features.nimdrake.tensor):
         check chunk.bindAs(1, DuckType.Double).toSeq == @[2.5'f64, 4.5]
         rows += chunk.len
       check rows == 2
+    test "slices, transposed tensors and more than one chunk of rows":
+      let conn = newDatabase().connect()
+      let big = arange(0'i64, 15_000'i64).reshape(5_000, 3)
+      conn.registerTensor("whole", big)
+      conn.registerTensor("part", big[1000 .. 3999, 1 .. 2])
+      conn.registerTensor("flipped", big.transpose())
+      check conn.value(int64, "SELECT sum(col_0 + col_1 + col_2)::BIGINT FROM whole") == 112_492_500
+      check conn.value(int64, "SELECT count(*) FROM part") == 3000
+      check conn.value(int64, "SELECT min(col_0) FROM part") == 3001
+      check conn.value(int64, "SELECT max(col_1) FROM part") == 11_999
+      check conn.value(int64, "SELECT count(*) FROM flipped") == 3
+      check conn.value(int64, "SELECT max(col_4999) FROM flipped") == 14_999
+
 else:
   suite "Tensor table registration (disabled)":
     test "registerTensor requires -d:features.nimdrake.tensor":

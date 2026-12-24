@@ -227,7 +227,9 @@ nbText: """
 
 `executeStreaming` reads the result one chunk at a time instead of loading it
 all into memory. The stream keeps the connection busy until the loop ends, so
-do not run another query on `con` inside the loop.
+do not run another query on `con` inside the loop: DuckDB 2.x refuses it, and
+1.x closes the stream. Open a second connection for that. If the query fails
+while you read it, the loop raises `OperationError`.
 """
 
 nbCodeInBlock:

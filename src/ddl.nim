@@ -16,7 +16,7 @@
 ## pragmas are only valid on top-level `createTable` columns; `sqlName` and
 ## `duckDecimal` also work on nested STRUCT fields.
 
-import std/[macros, options, strutils, tables]
+import std/[macros, options, strutils, tables, typetraits]
 
 import nint128
 import uuid4
@@ -25,12 +25,14 @@ import ./compatibility/decimal_compat
 import ./database
 import ./ffi
 import ./field_pragmas
+import ./field_writers
 import ./qresult
 import ./query
 import ./types
 from ./fetch import value
 
 export field_pragmas
+export enumValues, enumLabels, enumPosition, enumAt
 
 template optionInner[U](_: typedesc[Option[U]]): typedesc = U
 template seqInner[U](_: typedesc[seq[U]]): typedesc = U
@@ -106,9 +108,7 @@ proc logicalTypeForImpl[T](_: typedesc[T], width, scale: static int,
       logicalTypeForImpl(Key, 18, 3, true).handle,
       logicalTypeForImpl(Value, 18, 3, true).handle))
   elif T is enum:
-    var labels: seq[string]
-    for value in low(T)..high(T):
-      labels.add($value)
+    let labels = enumLabels[T]()
     var labelPointers = newSeq[cstring](labels.len)
     for index, label in labels:
       labelPointers[index] = label.cstring
@@ -246,8 +246,8 @@ proc sqlTypeForImpl[T](_: typedesc[T], width, scale: static int,
       sqlTypeForImpl(Value, 18, 3, true) & ")"
   elif T is enum:
     var labels: seq[string]
-    for value in low(T)..high(T):
-      labels.add("'" & ($value).replace("'", "''") & "'")
+    for label in enumLabels[T]():
+      labels.add("'" & label.replace("'", "''") & "'")
     "ENUM (" & labels.join(", ") & ")"
   elif T is object:
     const kind = toDuckType(T)

@@ -1,0 +1,82 @@
+name: 'Setup ccache'
+description: >-
+  Put ccache in front of the C compiler. The C compiler takes about 85% of a
+  test build, and most generated C files are the same in the next run. Save the
+  cache at the end of the job with actions/cache/save and the `key` output.
+
+inputs:
+  variant:
+    description: 'Separates the caches of matrix entries, e.g. the DuckDB version'
+    required: false
+    default: 'default'
+  msys2-shell:
+    description: 'Use the msys2 shell for commands (Windows only)'
+    required: false
+    default: 'false'
+
+outputs:
+  key:
+    description: 'Key to save the cache under'
+    value: ${{ steps.restore.outputs.cache-primary-key }}
+  cache-hit:
+    description: 'true when this exact key was restored, so saving is pointless'
+    value: ${{ steps.restore.outputs.cache-hit }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Restore ccache
+      id: restore
+      uses: actions/cache/restore@v4
+      with:
+        path: .ccache
+        key: ${{ runner.os }}-ccache-${{ github.job }}-${{ inputs.variant }}-${{ hashFiles('src/**/*.nim', 'tests/**/*.nim', '*.nimble', 'config.nims', 'justfile') }}
+        restore-keys: |
+          ${{ runner.os }}-ccache-${{ github.job }}-${{ inputs.variant }}-
+          ${{ runner.os }}-ccache-${{ github.job }}-
+          ${{ runner.os }}-ccache-
+
+    - name: Install ccache
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: '1'
+        HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      run: |
+        set -euo pipefail
+        if [ "$RUNNER_OS" = macOS ]; then
+          brew install --quiet ccache
+        else
+          sudo apt-get install -y -q ccache ||
+            { sudo apt-get update -q && sudo apt-get install -y -q ccache; }
+        fi
+        # ccache runs the compiler it is called as.
+        mkdir -p "$RUNNER_TEMP/ccache-bin"
+        for c in gcc g++ cc clang clang++; do
+          ln -sf "$(command -v ccache)" "$RUNNER_TEMP/ccache-bin/$c"
+        done
+        # /usr/bin/clang is a stub that never changes: identify the compiler by
+        # its version text instead of the file date.
+        {
+          echo "CCACHE_COMPILERCHECK=string:$(cc -v 2>&1 | tr '\n' ' ')"
+          echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache"
+          echo "CCACHE_MAXSIZE=500M"
+        } >> "$GITHUB_ENV"
+        echo "$RUNNER_TEMP/ccache-bin" >> "$GITHUB_PATH"
+
+    # The msys2 shell puts /mingw64/bin before GITHUB_PATH, so steps have to
+    # `export PATH="$CCACHE_BIN:$PATH"` themselves.
+    - name: Prepare ccache (Windows)
+      if: runner.os == 'Windows'
+      shell: ${{ inputs.msys2-shell == 'true' && 'msys2 {0}' || 'bash' }}
+      run: |
+        set -euo pipefail
+        mkdir -p .ccache-bin
+        cp "$MINGW_PREFIX/bin/ccache.exe" .ccache-bin/gcc.exe
+        {
+          echo "CCACHE_BIN=$PWD/.ccache-bin"
+          echo "CCACHE_COMPILER=$(cygpath -m "$MINGW_PREFIX/bin/gcc.exe")"
+          echo "CCACHE_COMPILERCHECK=string:$(gcc -v 2>&1 | tail -n 1)"
+          echo "CCACHE_DIR=$(cygpath -m "$PWD")/.ccache"
+          echo "CCACHE_MAXSIZE=500M"
+        } >> "$GITHUB_ENV"

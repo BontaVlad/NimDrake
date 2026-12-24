@@ -7,14 +7,17 @@ author        = "Sergiu Vlad Bonta"
 description   = "Duckdb nim wrapper"
 license       = "MIT"
 srcDir        = "src"
-bin           = @["nimdrake"]
 
 # Dependencies - normal/prod
 # Required by code under src/ at build/runtime.
 
-requires "nim >= 2.0.0", "nint128", "decimal >= 0.0.2",
-         "terminaltables >= 0.1.1", "uuid4 >= 0.9.3", "fusion >= 1.2",
-         "threading >= 0.2.1"
+requires "nim >= 2.2.6 & < 3.0.0",
+         "nint128 >= 0.3.3 & < 1.0.0",
+         "decimal >= 0.0.4 & < 1.0.0",
+         "terminaltables >= 0.1.1 & < 1.0.0",
+         "uuid4 >= 0.9.3 & < 1.0.0",
+         "fusion >= 1.2.0 & < 2.0.0",
+         "threading >= 0.3.0 & < 1.0.0"
 
 # Optional features
 # Activate with: nimble install --parser:declarative --features:arrow
@@ -25,10 +28,10 @@ requires "nim >= 2.0.0", "nint128", "decimal >= 0.0.2",
 # See https://github.com/BontaVlad/narrow for details.
 
 feature "arrow":
-  requires "narrow >= 0.1.0"
+  requires "narrow >= 0.1.0 & < 1.0.0"
 
 feature "tensor":
-  requires "arraymancer"
+  requires "arraymancer >= 0.7.33 & < 1.0.0"
 
 # Dependencies - dev
 # Only used by tests, benchmarks, or wrapper regeneration (-d:useFuthark).
@@ -36,49 +39,49 @@ feature "tensor":
 # Code can gate on `when defined(features.nimdrake.dev)`.
 
 dev:
-  requires "criterion >= 0.3.1", "unittest2 >= 0.2.3",
-           "nimibook >= 0.4.0"
+  requires "criterion >= 0.3.1 & < 1.0.0",
+           "unittest2 >= 0.3.0 & < 1.0.0",
+           "nimibook >= 0.4.0 & < 1.0.0"
 
 # Tasks
 
-const duckdbVersion = "v1.5.4"
+# DUCKDB_VERSION selects the release to fetch; 1.5.4 stays the default.
+const supportedDuckdbVersions = ["1.5.4", "2.0.1"]
 
 proc fetchLib() =
+  let requestedVersion = getEnv("DUCKDB_VERSION")
+  let version =
+    if requestedVersion.len == 0: "1.5.4"
+    else: requestedVersion
+  if version notin supportedDuckdbVersions:
+    echo "Unsupported DUCKDB_VERSION: ", version,
+      ". Supported versions: ", supportedDuckdbVersions.join(", ")
+    quit(1)
+
   let includeDir = "src" / "include"
   mkDir(includeDir)
 
-  var asset = ""
+  var platform = ""
   var libraryName = ""
-  var expectedSha256 = ""
 
   when defined(linux):
     libraryName = "libduckdb.so"
     if hostCPU == "amd64":
-      asset = "libduckdb-linux-amd64.zip"
-      expectedSha256 =
-        "838d98a85e697bab9935010c88a8c67d3312ccedcab4cb4a0ba01da65113bb70"
+      platform = "linux-amd64"
     elif hostCPU == "arm64":
-      asset = "libduckdb-linux-arm64.zip"
-      expectedSha256 =
-        "7e154fd14d5b7afd7c9f36071000bf4badd3fa57a125cf7dc596f2c5ad82c1b2"
+      platform = "linux-arm64"
     else:
       echo "DuckDB automatic download does not support Linux CPU: ", hostCPU
       quit(1)
   elif defined(macosx):
-    asset = "libduckdb-osx-universal.zip"
+    platform = "osx-universal"
     libraryName = "libduckdb.dylib"
-    expectedSha256 =
-      "3f3c52970ad1407ec5037062e1a5e575b24bd5b993c889f89fe5876eff47782c"
   elif defined(windows):
     libraryName = "duckdb.dll"
     if hostCPU == "amd64":
-      asset = "libduckdb-windows-amd64.zip"
-      expectedSha256 =
-        "74e73afd3b010c6f310e14a961fff679f876952bc196f82584b0e2e76d11a91f"
+      platform = "windows-amd64"
     elif hostCPU == "arm64":
-      asset = "libduckdb-windows-arm64.zip"
-      expectedSha256 =
-        "8056a9fc58a7c0ced9ebd5eb804e1bd2caf0e1ffb6711c8bd0c3ac0558a7da7f"
+      platform = "windows-arm64"
     else:
       echo "DuckDB automatic download does not support Windows CPU: ", hostCPU
       quit(1)
@@ -86,86 +89,112 @@ proc fetchLib() =
     echo "DuckDB automatic download does not support OS: ", hostOS
     quit(1)
 
+  let asset =
+    if version == "1.5.4": "libduckdb-" & platform & ".zip"
+    else: "duckdb-shared-libs-" & platform & ".tar.gz"
+  let expectedSha256 =
+    if version == "1.5.4":
+      case platform
+      of "linux-amd64":
+        "838d98a85e697bab9935010c88a8c67d3312ccedcab4cb4a0ba01da65113bb70"
+      of "linux-arm64":
+        "7e154fd14d5b7afd7c9f36071000bf4badd3fa57a125cf7dc596f2c5ad82c1b2"
+      of "osx-universal":
+        "3f3c52970ad1407ec5037062e1a5e575b24bd5b993c889f89fe5876eff47782c"
+      of "windows-amd64":
+        "74e73afd3b010c6f310e14a961fff679f876952bc196f82584b0e2e76d11a91f"
+      of "windows-arm64":
+        "8056a9fc58a7c0ced9ebd5eb804e1bd2caf0e1ffb6711c8bd0c3ac0558a7da7f"
+      else: ""
+    else:
+      case platform
+      of "linux-amd64":
+        "e25502612fed533a243b61f23a2a574daad030e7e88906222a5f0ab30d06769e"
+      of "linux-arm64":
+        "811e8b4d0226f5e531f583aadc798070ffb33b350e3823be563a2ebeb2c68593"
+      of "osx-universal":
+        "9a4be5a2a31ad5bb8c92bf37f18d59b9c10a79b392d7848cabd6eb2e05837449"
+      of "windows-amd64":
+        "d51f23831423b82418ee1d5bae324484f9fbe4a2c2424fa5b6be3392453c62ce"
+      of "windows-arm64":
+        "8b5a2b23f78f96bcf8b22204629f02f6b49e08383717338c6b5f951874d1f09e"
+      else: ""
+
   let libraryPath = includeDir / libraryName
   let headerPath = includeDir / "duckdb.h"
   let importPath = includeDir / "libduckdb.lib"
+  let versionPath = includeDir / "duckdb.version"
   if fileExists(libraryPath) and fileExists(headerPath) and
       (not defined(windows) or fileExists(importPath)):
-    return
+    if requestedVersion.len == 0:
+      return
+    if fileExists(versionPath) and readFile(versionPath).strip() == version:
+      return
 
-  let tempDir = getTempDir() / "nimdrake-duckdb"
-  let archivePath = tempDir / asset
-  let extractDir = tempDir / "extract"
-  let url = "https://github.com/duckdb/duckdb/releases/download/" &
-    duckdbVersion & "/" & asset
+  # Next to the target, so every tool agrees on the path. An MSYS2 shell and
+  # Windows itself disagree on where the temporary directory is.
+  let downloadDir = getCurrentDir() / includeDir / "download"
+  let archivePath = downloadDir / asset
+  let url = "https://github.com/duckdb/duckdb/releases/download/v" &
+    version & "/" & asset
 
-  try:
-    rmDir(tempDir)
-    mkDir(extractDir)
-    exec "curl -fL --retry 3 --retry-all-errors --retry-delay 2 -o " &
-      quoteShell(archivePath) & " " & quoteShell(url)
-
-    when defined(windows):
-      let psScript = "Expand-Archive -LiteralPath '" &
-        archivePath.replace("'", "''") & "' -DestinationPath '" &
-        extractDir.replace("'", "''") & "' -Force"
-      exec "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass " &
-        "-Command " & quoteShell(psScript)
-    else:
-      try:
-        exec "unzip -q -o " & quoteShell(archivePath) & " -d " &
-          quoteShell(extractDir)
-      except OSError:
-        exec "bsdtar -xf " & quoteShell(archivePath) & " -C " &
-          quoteShell(extractDir)
-
-    let digestCommand =
-      when defined(windows):
-        let psScript = "(Get-FileHash -Algorithm SHA256 -LiteralPath '" &
-          archivePath.replace("'", "''") & "').Hash"
-        "powershell -NoProfile -NonInteractive -Command " &
-          quoteShell(psScript)
-      else:
-        "sha256sum " & quoteShell(archivePath) &
-          " 2>/dev/null || shasum -a 256 " & quoteShell(archivePath)
-    let (digestOutput, digestCode) = gorgeEx(digestCommand)
-    if digestCode != 0 or digestOutput.splitWhitespace().len == 0 or
-        digestOutput.splitWhitespace()[0].toLowerAscii != expectedSha256:
-      echo "DuckDB archive checksum verification failed for ", asset
+  # No try/finally: the Nim script VM crashes when cleanup in a `finally` runs
+  # after an exception, which hides the real error.
+  proc run(command: string) =
+    let (output, code) = gorgeEx(command)
+    if code != 0:
+      echo "Command failed (exit ", code, "): ", command
+      echo output
+      rmDir(downloadDir)
       quit(1)
 
+  rmDir(downloadDir)
+  mkDir(downloadDir)
+  echo "Downloading ", url
+  run "curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 -o " &
+    quoteShell(archivePath) & " " & quoteShell(url)
+
+  let digestCommand =
     when defined(windows):
-      exec "copy /Y " & quoteShell(extractDir / libraryName) & " " &
-        quoteShell(libraryPath)
-      exec "copy /Y " & quoteShell(extractDir / "duckdb.h") & " " &
-        quoteShell(headerPath)
-      exec "copy /Y " & quoteShell(extractDir / "duckdb.lib") & " " &
-        quoteShell(importPath)
+      "certutil -hashfile " & quoteShell(archivePath) & " SHA256"
     else:
-      exec "cp " & quoteShell(extractDir / libraryName) & " " &
-        quoteShell(libraryPath)
-      exec "cp " & quoteShell(extractDir / "duckdb.h") & " " &
-        quoteShell(headerPath)
-  finally:
-    rmDir(tempDir)
+      "sha256sum " & quoteShell(archivePath) &
+        " 2>/dev/null || shasum -a 256 " & quoteShell(archivePath)
+  let digestOutput = gorgeEx(digestCommand).output
+  if expectedSha256 notin digestOutput.toLowerAscii:
+    echo "DuckDB archive checksum verification failed for ", asset
+    echo digestOutput
+    rmDir(downloadDir)
+    quit(1)
+
+  when defined(windows):
+    # Windows ships bsdtar, which also reads zip. Another tar on PATH (Git,
+    # MSYS2) reads "C:" in a path as a host name.
+    run quoteShell(getEnv("SystemRoot") / "System32" / "tar.exe") & " -xf " &
+      quoteShell(archivePath) & " -C " & quoteShell(downloadDir)
+  elif defined(macosx):
+    run "tar -xf " & quoteShell(archivePath) & " -C " & quoteShell(downloadDir)
+  else:
+    if version == "1.5.4":
+      run "unzip -q -o " & quoteShell(archivePath) & " -d " &
+        quoteShell(downloadDir) & " || bsdtar -xf " & quoteShell(archivePath) &
+        " -C " & quoteShell(downloadDir)
+    else:
+      run "tar -xzf " & quoteShell(archivePath) & " -C " &
+        quoteShell(downloadDir)
+
+  cpFile(downloadDir / libraryName, libraryPath)
+  cpFile(downloadDir / "duckdb.h", headerPath)
+  when defined(windows):
+    cpFile(downloadDir / "duckdb.lib", importPath)
+  writeFile(versionPath, version)
+  rmDir(downloadDir)
 
 task fetchLib, "Download the DuckDB native library for this platform":
   fetchLib()
 
 before install:
   fetchLib()
-
-when defined(windows):
-  after install:
-    # Nimble's global install puts the generated binary beside this file.
-    # Keep the DLL beside it so Windows can resolve the runtime dependency.
-    let installedDll =
-      if fileExists("include/duckdb.dll"): "include/duckdb.dll"
-      elif fileExists("src/include/duckdb.dll"): "src/include/duckdb.dll"
-      else: ""
-    if installedDll.len > 0:
-      exec "copy /Y " & quoteShell(installedDll) & " " &
-        quoteShell("duckdb.dll")
 
 task test, "run testament":
   exec "testament p \"./tests/**/test_*.nim\""

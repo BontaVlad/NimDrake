@@ -1,6 +1,6 @@
 import std/options
 import unittest2
-import ../src/[database, query, types, qresult, complex, aggregate_functions]
+import ../src/[database, query, types, qresult, nested, aggregate_functions]
 
 # Two state types with the same conventional callback names in one module:
 # overload resolution must pick the overload matching the state type.

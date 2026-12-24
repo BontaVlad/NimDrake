@@ -45,7 +45,14 @@ else:
   # linker and runtime paths from the FFI module itself.
   when not defined(nimsuggest):
     const duckdbLibDir = currentSourcePath.parentDir / "include"
-    {.passL: "-L" & duckdbLibDir.}
+    when defined(windows):
+      # The vendored import library lives in include/; a system install (e.g.
+      # MSYS2) lives in the MinGW prefix. Windows has no rpath for the DLL, so
+      # users put its directory on PATH (see README).
+      {.passL: "-L" & duckdbLibDir.}
+      {.passL: "-L" & getEnv("MINGW_PREFIX_WIN", "C:/msys64/mingw64") / "lib".}
+    else:
+      {.passL: "-L" & duckdbLibDir.}
     {.passL: "-lduckdb".}
     when defined(linux):
       {.passL: "-Wl,-rpath,\\$ORIGIN/include".}

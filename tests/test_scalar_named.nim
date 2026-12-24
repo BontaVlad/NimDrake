@@ -1,6 +1,6 @@
 import std/options
 import unittest2
-import ../src/[database, query, scalar_functions, types, qresult, complex, exceptions]
+import ../src/[database, query, scalar_functions, types, qresult, nested, exceptions]
 
 proc namedDouble(x: int64): int64 = x * 2
 

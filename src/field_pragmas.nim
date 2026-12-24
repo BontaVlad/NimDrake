@@ -55,7 +55,8 @@ proc findFieldPragmaInObject(node: NimNode, fieldName: string): NimNode =
       let nameNode = node[i]
       if nameNode.kind == nnkPragmaExpr and $nameNode[0] == fieldName:
         return nameNode[1]
-  of nnkRecList, nnkRecCase, nnkRecWhen:
+  of nnkObjectTy, nnkRefTy, nnkRecList, nnkRecCase, nnkRecWhen, nnkOfBranch,
+      nnkElifBranch, nnkElse:
     for child in node:
       result = findFieldPragmaInObject(child, fieldName)
       if result != nil:

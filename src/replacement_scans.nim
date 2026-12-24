@@ -49,7 +49,7 @@
 ##   (or fall through to the regular table-lookup path).
 
 import std/[macros]
-import /[ffi, database, complex]
+import /[ffi, database, nested]
 
 type
   ReplacementScanInfo* = object ## Context for one table-name interception.

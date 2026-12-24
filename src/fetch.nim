@@ -49,6 +49,11 @@ proc checkValueKind[T](view: ColumnView) =
         DuckType.TimestampMs, DuckType.TimestampNs}:
       raise newException(ValueError,
         "cannot decode " & $view.kind & " as DateTime")
+  elif T is ZonedTime:
+    if view.kind notin {DuckType.TimeTz, DuckType.TimestampTz,
+        DuckType.TimestampTzNs}:
+      raise newException(ValueError,
+        "cannot decode " & $view.kind & " as ZonedTime")
   else:
     const kind = scalarKind(T)
     when kind == DuckType.Invalid:
@@ -85,6 +90,20 @@ proc decodeScalarValue[T](view: ColumnView, row: int): T =
     else:
       raise newException(ValueError,
         "cannot decode " & $view.kind & " as DateTime")
+  elif T is ZonedTime:
+    if not view.valid(row):
+      raise newException(ValueError,
+        "NULL in non-optional value of type " & $T)
+    case view.kind
+    of DuckType.TimeTz:
+      result = view.bindAs(DuckType.TimeTz)[row]
+    of DuckType.TimestampTz:
+      result = view.bindAs(DuckType.TimestampTz)[row]
+    of DuckType.TimestampTzNs:
+      result = view.bindAs(DuckType.TimestampTzNs)[row]
+    else:
+      raise newException(ValueError,
+        "cannot decode " & $view.kind & " as ZonedTime")
   else:
     if not view.valid(row):
       raise newException(ValueError,
@@ -175,8 +194,8 @@ iterator stream*[T: object](con: Connection, _: typedesc[T], sql: string): T =
 
 iterator stream*[T: object, A: Args](con: Connection, _: typedesc[T],
     sql: string, args: A): T =
-  ## Prepares `sql`, binds `args`, and yields each row decoded into `T`
-  ## lazily. See the no-argument overload for streaming semantics.
-  let stmt = con.newStatement(sql)
-  for row in con.executeStreaming(stmt, args).rows(T):
+  ## Executes `sql` with `args`, using the statement cache if it is on, and yields each
+  ## row decoded into `T` lazily. See the no-argument overload for streaming
+  ## semantics.
+  for row in con.executeStreaming(sql, args).rows(T):
     yield row

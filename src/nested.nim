@@ -22,10 +22,13 @@
 ## The zero-copy descent procs in ``qresult.nim`` remain the hot path for
 ## performance-sensitive code.
 
-import std/[tables, hashes, times, options, strutils]
+import std/[tables, hashes, macros, times, options, strutils]
 import nint128
 
-import /[ffi, types, qresult, codec]
+import /[ffi, types, qresult, codec, field_pragmas]
+
+const variantPlaceholder* = "<VARIANT: cast to JSON or VARCHAR in SQL>"
+  ## Text held by a materialized `VARIANT` cell; the binary format is not decoded.
 
 # ---------------------------------------------------------------------------
 # NimValue — sum-type materialized value
@@ -48,6 +51,7 @@ type
     nvTime
     nvTimeTz
     nvTimestampTz
+    nvTimestampTzNs
     nvInterval
     nvDecimal
     nvEnum
@@ -78,6 +82,7 @@ type
     of nvTime: timeVal*: Time
     of nvTimeTz: timeTzVal*: ZonedTime
     of nvTimestampTz: timestampTzVal*: ZonedTime
+    of nvTimestampTzNs: timestampTzNsVal*: ZonedTime
     of nvInterval: intervalVal*: TimeInterval
     of nvDecimal:
       decimalRaw*: Int128
@@ -120,6 +125,7 @@ func `==`*(a, b: NimValue): bool =
   of nvTime: a.timeVal == b.timeVal
   of nvTimeTz: a.timeTzVal == b.timeTzVal
   of nvTimestampTz: a.timestampTzVal == b.timestampTzVal
+  of nvTimestampTzNs: a.timestampTzNsVal == b.timestampTzNsVal
   of nvInterval: a.intervalVal == b.intervalVal
   of nvDecimal:
     a.decimalRaw == b.decimalRaw and a.decimalWidth == b.decimalWidth and
@@ -171,6 +177,11 @@ func hash*(v: NimValue): Hash =
     result = result !& hash(v.timestampTzVal.time.nanosecond)
     result = result !& hash(v.timestampTzVal.utcOffset)
     result = result !& hash(v.timestampTzVal.isDst)
+  of nvTimestampTzNs:
+    result = result !& hash(v.timestampTzNsVal.time.toUnix)
+    result = result !& hash(v.timestampTzNsVal.time.nanosecond)
+    result = result !& hash(v.timestampTzNsVal.utcOffset)
+    result = result !& hash(v.timestampTzNsVal.isDst)
   of nvInterval:
     result = result !& hash(v.intervalVal.years)
     result = result !& hash(v.intervalVal.months)
@@ -420,7 +431,7 @@ proc appendFormat(result: var string, v: NimValue, quoteStr: bool) =
       appendTemporalDate(result, dt.year, ord(dt.month), int(dt.monthday))
   of nvTime:
     appendTemporalTime(result, v.timeVal.toUnix,
-      int(v.timeVal.nanosecond), 6)
+      int(v.timeVal.nanosecond), 9)
   of nvTimeTz:
     appendTemporalTime(result, v.timeTzVal.time.toUnix,
       int(v.timeTzVal.time.nanosecond), 6)
@@ -436,6 +447,17 @@ proc appendFormat(result: var string, v: NimValue, quoteStr: bool) =
       result.add "-infinity"
     else:
       appendTemporalDateTime(result, t.inZone(utc()), 6)
+      result.add "+00"
+  of nvTimestampTzNs:
+    let t = v.timestampTzNsVal.time
+    let unix = t.toUnix
+    let nanos = int(t.nanosecond)
+    if unix == 9_223_372_036'i64 and nanos == 854_775_807:
+      result.add "infinity"
+    elif unix == -9_223_372_037'i64 and nanos == 145_224_193:
+      result.add "-infinity"
+    else:
+      appendTemporalDateTime(result, t.inZone(utc()), 9)
       result.add "+00"
   of nvInterval:
     appendInterval(result, v.intervalVal)
@@ -548,9 +570,17 @@ proc toNimValue*(cv: ColumnView, i: int): NimValue =
   of DuckType.Bit:
     let v = cv.bindAs(DuckType.Bit)
     result = NimValue(kind: nvString, strVal: v[i])
+  of DuckType.Bignum:
+    let v = cv.bindAs(DuckType.Bignum)
+    result = NimValue(kind: nvString, strVal: v[i])
   of DuckType.Blob:
     let v = cv.bindAs(DuckType.Blob)
     result = NimValue(kind: nvBlob, blobVal: v[i])
+  of DuckType.Geometry:
+    let v = cv.bindAs(DuckType.Geometry)
+    result = NimValue(kind: nvBlob, blobVal: v[i])
+  of DuckType.Variant:
+    result = NimValue(kind: nvString, strVal: variantPlaceholder)
   of DuckType.HugeInt:
     let v = cv.bindAs(DuckType.HugeInt)
     result = NimValue(kind: nvHuge, hugeVal: v[i])
@@ -582,12 +612,18 @@ proc toNimValue*(cv: ColumnView, i: int): NimValue =
   of DuckType.Time:
     let v = cv.bindAs(DuckType.Time)
     result = NimValue(kind: nvTime, timeVal: v[i])
+  of DuckType.TimeNs:
+    let v = cv.bindAs(DuckType.TimeNs)
+    result = NimValue(kind: nvTime, timeVal: v[i])
   of DuckType.TimeTz:
     let v = cv.bindAs(DuckType.TimeTz)
     result = NimValue(kind: nvTimeTz, timeTzVal: v[i])
   of DuckType.TimestampTz:
     let v = cv.bindAs(DuckType.TimestampTz)
     result = NimValue(kind: nvTimestampTz, timestampTzVal: v[i])
+  of DuckType.TimestampTzNs:
+    let v = cv.bindAs(DuckType.TimestampTzNs)
+    result = NimValue(kind: nvTimestampTzNs, timestampTzNsVal: v[i])
   of DuckType.Interval:
     let v = cv.bindAs(DuckType.Interval)
     result = NimValue(kind: nvInterval, intervalVal: v[i])
@@ -727,7 +763,11 @@ proc toNimValue*[T](value: T): NimValue =
     when kind == DuckType.Invalid:
       var fields = newSeq[(string, NimValue)]()
       for name, field in fieldPairs(value):
-        fields.add((name, toNimValue(field)))
+        when hasCustomPragma(field, sqlName):
+          const memberName = stringPragmaArg(field, "sqlName")
+          fields.add((memberName, toNimValue(field)))
+        else:
+          fields.add((name, toNimValue(field)))
       result = NimValue(kind: nvStruct, fields: fields)
     else:
       {.error: "toNimValue: unsupported scalar object type " & $T.}
@@ -854,6 +894,8 @@ proc toNimValues*(cv: ColumnView): seq[NimValue] =
     NimValue(kind: nvTimeTz, timeTzVal: value)
   proc makeTimestampTz(value: ZonedTime): NimValue =
     NimValue(kind: nvTimestampTz, timestampTzVal: value)
+  proc makeTimestampTzNs(value: ZonedTime): NimValue =
+    NimValue(kind: nvTimestampTzNs, timestampTzNsVal: value)
   proc makeInterval(value: TimeInterval): NimValue =
     NimValue(kind: nvInterval, intervalVal: value)
   proc makeString(value: string): NimValue =
@@ -893,8 +935,18 @@ proc toNimValues*(cv: ColumnView): seq[NimValue] =
     fillScalar(DuckType.Varchar, makeString)
   of DuckType.Bit:
     fillScalar(DuckType.Bit, makeString)
+  of DuckType.Bignum:
+    fillScalar(DuckType.Bignum, makeString)
   of DuckType.Blob:
     fillScalar(DuckType.Blob, makeBlob)
+  of DuckType.Geometry:
+    fillScalar(DuckType.Geometry, makeBlob)
+  of DuckType.Variant:
+    for i in 0 ..< cv.length:
+      if cv.valid(i):
+        result[i] = NimValue(kind: nvString, strVal: variantPlaceholder)
+      else:
+        result[i] = NimValue(kind: nvNull)
   of DuckType.HugeInt:
     let v = cv.bindAs(DuckType.HugeInt)
     for i in 0 ..< cv.length:
@@ -916,10 +968,14 @@ proc toNimValues*(cv: ColumnView): seq[NimValue] =
     fillScalar(DuckType.Date, makeDate)
   of DuckType.Time:
     fillScalar(DuckType.Time, makeTime)
+  of DuckType.TimeNs:
+    fillScalar(DuckType.TimeNs, makeTime)
   of DuckType.TimeTz:
     fillScalar(DuckType.TimeTz, makeTimeTz)
   of DuckType.TimestampTz:
     fillScalar(DuckType.TimestampTz, makeTimestampTz)
+  of DuckType.TimestampTzNs:
+    fillScalar(DuckType.TimestampTzNs, makeTimestampTzNs)
   of DuckType.Interval:
     fillScalar(DuckType.Interval, makeInterval)
   of DuckType.Decimal:
@@ -1111,6 +1167,7 @@ proc duckTypeOfNimValue(nv: NimValue): Option[DuckType] =
   of nvTime: some(DuckType.Time)
   of nvTimeTz: some(DuckType.TimeTz)
   of nvTimestampTz: some(DuckType.TimestampTz)
+  of nvTimestampTzNs: some(DuckType.TimestampTzNs)
   of nvInterval: some(DuckType.Interval)
   of nvString: some(DuckType.Varchar)
   else:        none(DuckType)
@@ -1159,6 +1216,8 @@ proc toDuckValue*(nv: NimValue): duckdb_value =
   of nvTimestampTz:
     result = duckdb_create_timestamp_tz(duckdb_timestamp(
       micros: toDuckTimestampTz(nv.timestampTzVal)))
+  of nvTimestampTzNs:
+    result = newTimestampTzNsValue(toDuckTimestampTzNs(nv.timestampTzNsVal))
   of nvInterval:
     result = duckdb_create_interval(toInterval(nv.intervalVal))
   of nvDecimal:
@@ -1415,6 +1474,9 @@ proc toDuckValue*(nv: NimValue, logicalType: LogicalType): duckdb_value =
     requireValueKind(nv, {nvTimestampTz}, target)
     result = duckdb_create_timestamp_tz(duckdb_timestamp(
       micros: toDuckTimestampTz(nv.timestampTzVal)))
+  of DuckType.TimestampTzNs:
+    requireValueKind(nv, {nvTimestampTzNs}, target)
+    result = newTimestampTzNsValue(toDuckTimestampTzNs(nv.timestampTzNsVal))
   of DuckType.Interval:
     requireValueKind(nv, {nvInterval}, target)
     result = duckdb_create_interval(toInterval(nv.intervalVal))

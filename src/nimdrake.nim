@@ -28,10 +28,13 @@
 
 import
   /[
-    types, config, complex, ffi, database, qresult, codec, table,
-    query, table_functions, scalar_functions, replacement_scans, display,
+    types, config, nested, ffi, database, qresult, codec, table,
+    query, table_functions, scalar_functions, scalar_columns, cast_functions,
+    copy_functions,
+    replacement_scans, display,
     table_scan, aggregate_functions, catalog, transaction, exceptions,
-    struct_mapping, ddl, field_pragmas, fetch, files, seq_source,
+    struct_mapping, ddl, field_pragmas, fetch, files, seq_source, batch,
+    profiling,
   ]
 
 when defined(features.nimdrake.arrow):
@@ -53,10 +56,13 @@ runnableExamples:
     assert @["Value_1", "Value_2", "Value_3"] == chunk.bindAs(1, DuckType.Varchar).toSeq
 
 export
-  types, config, complex, ffi, database, query, qresult, codec, table,
-  table_functions, scalar_functions, replacement_scans, display,
+  types, config, nested, ffi, database, query, qresult, codec, table,
+  table_functions, scalar_functions, scalar_columns, cast_functions, copy_functions,
+  replacement_scans,
+  display,
   table_scan, aggregate_functions, catalog, transaction, exceptions,
-  struct_mapping, ddl, field_pragmas, fetch, files, seq_source
+  struct_mapping, ddl, field_pragmas, fetch, files, seq_source, batch,
+  profiling
 
 when defined(features.nimdrake.arrow):
   export arrow, narrow_table_scan

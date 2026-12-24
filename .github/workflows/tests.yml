@@ -31,21 +31,128 @@ concurrency:
 jobs:
   tests:
     runs-on: ${{ matrix.os }}
+    # A macOS run without caches first compiles Nim itself.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS is paused, not dropped: GitHub is short of Macs (ARM and Intel)
+        # and cancels jobs that wait too long for one. Add `macos-latest` back
+        # here and in `consumer` when they start again.
+        os:
+          - ubuntu-24.04
+          - windows-latest
+        duckdb:
+          - '1.5.4'
+          - '2.0.1'
+    env:
+      NIMBLE_USE_SYSTEM_NIM: "1"
+      # Also read by `nimble fetchLib` (run by `nimble install`), so it cannot
+      # vendor another version, and by test_database, which checks the version.
+      DUCKDB_VERSION: ${{ matrix.duckdb }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install just
+        uses: extractions/setup-just@v2
+
+      - name: Setup MSYS2 (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          cache: true
+          path-type: inherit
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-ccache
+            mingw-w64-x86_64-pkg-config
+            mingw-w64-x86_64-git
+            unzip
+
+      - name: Install DuckDB
+        uses: ./.github/actions/install-duckdb
+        with:
+          version: ${{ matrix.duckdb }}
+          msys2-shell: ${{ runner.os == 'Windows' }}
+
+      - name: Setup Nim
+        uses: ./.github/actions/setup-nim
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          msys2-shell: ${{ runner.os == 'Windows' }}
+
+      - name: Setup ccache
+        id: ccache
+        uses: ./.github/actions/setup-ccache
+        with:
+          variant: ${{ matrix.duckdb }}
+          msys2-shell: ${{ runner.os == 'Windows' }}
+
+      - name: Test
+        if: runner.os != 'Windows'
+        run: just test 4 --durations=all
+
+      # Release builds use Nim's own allocator (debug uses -d:useMalloc for
+      # ASan), the only configuration where DuckDB worker threads allocate
+      # through it. Catches callbacks that skip registerForeignThread.
+      - name: Test (release)
+        if: runner.os != 'Windows'
+        run: just --set mode release test 4 --durations=all
+
+      - name: Test (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          export PATH="$CCACHE_BIN:$PATH"
+          just --set asan 0 --set leaks false test 4 --durations=all
+
+      - name: Test (release, Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          export PATH="$CCACHE_BIN:$PATH"
+          just --set mode release test 4 --durations=all
+          ccache -s
+
+      - name: Save ccache
+        if: ${{ !cancelled() && steps.ccache.outputs.key != '' && steps.ccache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.ccache.outputs.key }}
+
+      # A crash prints nothing here, because -d:noSignalHandler turns off Nim's
+      # stack trace. Build the failed tests again with the trace on.
+      - name: Diagnose (Windows)
+        if: failure() && runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          export PATH="$CCACHE_BIN:$PATH"
+          grep -l . nimcache/tests/*/*.failed 2>/dev/null | while read -r f; do
+            t="$(basename "$f" .failed)"
+            echo "=== $t ==="
+            nim c -r --hints:off --warnings:off --debuginfo:on -d:useMalloc \
+              "tests/$t.nim" </dev/null || echo "exit=$?"
+          done
+
+  # Install the package from the checkout and use it from a project outside the
+  # repository. Catches packaging mistakes (missing files, link flags, rpaths).
+  consumer:
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os:
           - ubuntu-24.04
-          - macos-latest
           - windows-latest
     env:
       NIMBLE_USE_SYSTEM_NIM: "1"
+      DUCKDB_VERSION: '1.5.4'
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install just
-        uses: extractions/setup-just@v2
 
       - name: Setup MSYS2 (Windows)
         if: runner.os == 'Windows'
@@ -64,7 +171,6 @@ jobs:
       - name: Install DuckDB
         uses: ./.github/actions/install-duckdb
         with:
-          cache-suffix: tests
           msys2-shell: ${{ runner.os == 'Windows' }}
 
       - name: Setup Nim
@@ -73,63 +179,58 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           msys2-shell: ${{ runner.os == 'Windows' }}
 
-      - name: Test
+      # `shell` takes no expressions in a workflow, hence two steps.
+      - name: Install package from checkout (Linux/macOS)
         if: runner.os != 'Windows'
-        run: just test 4 --durations=all
+        run: nimble install -y --useSystemNim
 
-      # Release builds use Nim's own allocator (debug uses -d:useMalloc for
-      # ASan), the only configuration where DuckDB worker threads allocate
-      # through it. Catches callbacks that skip registerForeignThread.
-      - name: Test (release)
+      - name: Install package from checkout (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: nimble install -y --useSystemNim
+
+      - name: Build and run consumer (Linux/macOS)
         if: runner.os != 'Windows'
-        run: just --set mode release test 4 --durations=all
+        run: |
+          set -euo pipefail
+          rm -rf ../nimdrake-consumer
+          cp -r tests/consumer ../nimdrake-consumer
+          cd ../nimdrake-consumer
+          nimble build -y
+          ./consumer
 
-      - name: Diagnose (Windows)
+      - name: Build and run consumer (Windows)
         if: runner.os == 'Windows'
         shell: msys2 {0}
         run: |
-          set -x
-          echo "=== PATH ==="
-          echo "$PATH"
-          echo "=== duckdb.dll on disk ==="
-          ls -la /mingw64/bin/duckdb.dll 2>&1 || true
-          ls -la /mingw64/lib/libduckdb.lib 2>&1 || true
-          echo "=== nim / gcc ==="
-          nim -v | head -2
-          which gcc
-          echo "=== compile one test (no -r) ==="
-          mkdir -p nimcache/tests/test_aggregate_functions
-          nim c --verbosity:0 --hints:off --mm:orc --excessiveStackTrace:on \
-            -d:debug -d:nimDebugDlOpen --opt:none --debuginfo:on --debugger:native \
-            -d:useMalloc -d:noSignalHandler --passC:-O0 --passC:-g3 \
-            -o:nimcache/tests/test_aggregate_functions/test_aggregate_functions.exe \
-            tests/test_aggregate_functions.nim
-          echo "compile exit=$?"
-          echo "=== DLL dependencies of exe ==="
-          objdump -p nimcache/tests/test_aggregate_functions/test_aggregate_functions.exe | grep "DLL Name"
-          echo "=== run exe directly ==="
-          ./nimcache/tests/test_aggregate_functions/test_aggregate_functions.exe
-          echo "run exit=$?"
-
-      - name: Test (Windows)
-        if: runner.os == 'Windows'
-        shell: msys2 {0}
-        run: just --set asan 0 --set leaks false test 4 --durations=all
-
-      - name: Test (release, Windows)
-        if: runner.os == 'Windows'
-        shell: msys2 {0}
-        run: just --set mode release test 4 --durations=all
+          set -euo pipefail
+          # Windows has no rpath: the DLL must be on PATH at runtime.
+          pkg="$(cygpath -u "$(nimble path nimdrake | head -n 1)")"
+          echo "NimDrake package: $pkg"
+          export PATH="$pkg/include:$PATH"
+          rm -rf ../nimdrake-consumer
+          cp -r tests/consumer ../nimdrake-consumer
+          cd ../nimdrake-consumer
+          nimble build -y --passC:-Wno-implicit-function-declaration
+          ./consumer.exe
 
   # narrow (Arrow GLib bindings) is an optional feature, so the main matrix
-  # never builds it. Homebrew ships a current apache-arrow-glib, while on
-  # Ubuntu narrow's own CI has to build GLib 2.86 from source, so macOS is
-  # the cheap place to run these.
+  # never builds it. It runs on Ubuntu 26.04, the first with the GLib 2.86 that
+  # narrow needs: those runners start sooner and are faster than macOS.
   arrow:
-    runs-on: macos-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        duckdb:
+          - '1.5.4'
+          - '2.0.1'
     env:
       NIMBLE_USE_SYSTEM_NIM: "1"
+      # Also read by `nimble fetchLib` (run by `nimble install`), so it cannot
+      # vendor another version, and by test_database, which checks the version.
+      DUCKDB_VERSION: ${{ matrix.duckdb }}
     steps:
       - uses: actions/checkout@v4
 
@@ -137,14 +238,12 @@ jobs:
         uses: extractions/setup-just@v2
 
       - name: Install Arrow GLib
-        run: |
-          brew install apache-arrow-glib pkg-config
-          echo "PKG_CONFIG_PATH=$(brew --prefix libffi)/lib/pkgconfig" >> "$GITHUB_ENV"
+        uses: ./.github/actions/install-arrow
 
       - name: Install DuckDB
         uses: ./.github/actions/install-duckdb
         with:
-          cache-suffix: arrow
+          version: ${{ matrix.duckdb }}
 
       - name: Setup Nim
         uses: ./.github/actions/setup-nim
@@ -154,11 +253,80 @@ jobs:
       - name: Install narrow
         run: nimble install -y --useSystemNim --parser:declarative --features:arrow
 
-      - name: Arrow versions
-        run: pkg-config --modversion arrow-glib arrow-dataset-glib parquet-glib
+      - name: Setup ccache
+        id: ccache
+        uses: ./.github/actions/setup-ccache
+        with:
+          variant: ${{ matrix.duckdb }}
 
       - name: Test (arrow)
         run: just test 4 --features=arrow --durations=all
 
       - name: Test (arrow, release)
         run: just --set mode release test 4 --features=arrow --durations=all
+
+      - name: Save ccache
+        if: ${{ !cancelled() && steps.ccache.outputs.key != '' && steps.ccache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.ccache.outputs.key }}
+
+  # The oldest Nim that nimdrake.nimble allows: build and run a few central
+  # tests, so the lower bound stays true.
+  oldest-nim:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      NIMBLE_USE_SYSTEM_NIM: "1"
+      DUCKDB_VERSION: '1.5.4'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install DuckDB
+        uses: ./.github/actions/install-duckdb
+
+      - name: Setup Nim
+        uses: ./.github/actions/setup-nim
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          nim-version: '2.2.6'
+
+      # The Nimble of this Nim does not know the `dev` feature.
+      - name: Install unittest2
+        run: nimble install -y --useSystemNim "unittest2@>= 0.3.0 & < 1.0.0"
+
+      - name: Test
+        run: |
+          set -euo pipefail
+          for t in test_database test_query test_struct_mapping test_scalar_functions \
+              test_ddl test_enum_gaps test_append_bulk; do
+            nim c -r --hints:off "tests/$t.nim"
+          done
+
+  # The optional Arraymancer feature, which the main matrix never builds.
+  tensor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      NIMBLE_USE_SYSTEM_NIM: "1"
+      DUCKDB_VERSION: '1.5.4'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install BLAS and LAPACK
+        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev liblapack-dev
+
+      - name: Install DuckDB
+        uses: ./.github/actions/install-duckdb
+
+      - name: Setup Nim
+        uses: ./.github/actions/setup-nim
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Arraymancer
+        run: nimble install -y --useSystemNim --parser:declarative --features:tensor
+
+      - name: Test (tensor)
+        run: nim c -r --hints:off -d:features.nimdrake.tensor tests/test_tensor.nim

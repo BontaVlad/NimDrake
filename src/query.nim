@@ -27,7 +27,7 @@
 ##   DuckDB handle and must never outlive their `Connection`. Copying an
 ##   `Appender` is a compile error.
 import std/[strformat, strutils, times, options, json, tables, macros]
-import /[ffi, types, database, qresult, codec, complex, catalog, exceptions,
+import /[ffi, types, database, qresult, codec, nested, catalog, exceptions, field_writers,
     field_pragmas]
 
 runnableExamples:
@@ -540,6 +540,37 @@ template append*[T](appender: var Appender, val: Option[T]) =
 # execute — streaming (default)
 # ---------------------------------------------------------------------------
 
+template withCachedStatement(con: Connection, query: Query,
+    streaming: static bool, body: untyped) =
+  ## Runs `body` with `stmt` prepared for `query`, reusing the connection's
+  ## cache. The entry is out of the cache while `body` runs; on error the
+  ## statement is destroyed instead of being cached again. A streaming
+  ## statement is parked until the next execution so a result still open on
+  ## the same SQL does not share it.
+  block:
+    let sql = string(query)
+    var prev = con.takeDetachedStatement()
+    let prevSql = prev.sql
+    var prevStmt = move prev.stmt
+    var stmt {.inject.} = con.takeCachedStatement(sql)
+    try:
+      if stmt.rawHandle == nil:
+        stmt = con.newStatement(query)
+      body
+    except CatchableError:
+      destroyStatement(stmt)
+      con.setDetachedStatement(prevSql, prevStmt)
+      raise
+    if prevStmt.rawHandle != nil:
+      con.putCachedStatement(prevSql, prevStmt)
+    when streaming:
+      if con.statementCacheSize > 0:
+        con.setDetachedStatement(sql, stmt)
+      else:
+        con.putCachedStatement(sql, stmt)
+    else:
+      con.putCachedStatement(sql, stmt)
+
 proc bindArguments[T: Values](statement: Statement, args: T) =
   ## Binds tuple/object `args` to the placeholders of `statement`.
   ##
@@ -548,6 +579,8 @@ proc bindArguments[T: Values](statement: Statement, args: T) =
   ## Named statements (`$name`) bind each parameter to the field with the same
   ## name (exact match first, then case-insensitive). A missing field or an
   ## unused field raises `ValueError`. The plan is resolved once per call.
+  check(duckdb_clear_bindings(statement),
+    "Failed to clear previous prepared statement bindings")
   var params: seq[Parameter]
   var allPositional = true
   for p in statement.parameters:
@@ -555,6 +588,12 @@ proc bindArguments[T: Values](statement: Statement, args: T) =
     if p.name != $p.idx:
       allPositional = false
   if allPositional:
+    var fieldCount = 0
+    for _, _ in fieldPairs(args):
+      inc fieldCount
+    if fieldCount != params.len:
+      raise newException(ValueError,
+        "expected " & $params.len & " arguments, got " & $fieldCount)
     var i = 0
     for value in args.fields:
       check(
@@ -627,11 +666,11 @@ proc executeStreaming*[T: Values](
 proc executeStreaming*[T: Values](
     con: Connection, query: Query, args: T
 ): QResult[Streaming] {.discardable.} =
-  ## Executes a query with arguments by preparing a statement, returning a
-  ## streaming result. Named placeholders (`$name`) bind by field name of
-  ## `args`; positional ones bind by position.
-  let statement = newStatement(con, query)
-  result = con.executeStreaming(statement, args)
+  ## Executes a query with arguments, reusing a cached prepared statement if
+  ## `con.statementCacheSize` is set, returning a streaming result. Named placeholders (`$name`) bind
+  ## by field name of `args`; positional ones bind by position.
+  withCachedStatement(con, query, true):
+    result = con.executeStreaming(stmt, args)
 
 proc executeStreaming*(con: Connection, statement: Statement): QResult[Streaming] {.discardable.} =
   ## Executes a prepared statement, returning a streaming result.
@@ -657,10 +696,11 @@ proc execute*(con: Connection, query: Query): QResult[Materialized] {.discardabl
 proc execute*[T: Values](
     con: Connection, query: Query, args: T
 ): QResult[Materialized] {.discardable.} =
-  ## Executes a query with arguments by first preparing a statement,
-  ## returning a materialized result. Use `executeStreaming` for streaming.
-  let statement = newStatement(con, query)
-  result = con.executeMaterialized(statement, args)
+  ## Executes a query with arguments, reusing a cached prepared statement if
+  ## `con.statementCacheSize` is set, returning a materialized result. Use `executeStreaming` for
+  ## streaming.
+  withCachedStatement(con, query, false):
+    result = con.executeMaterialized(stmt, args)
 
 proc executeStreaming*(pending: PendingQueryResult): QResult[Streaming] {.discardable.} =
   ## Executes a pending query result, returning a streaming result.
@@ -705,8 +745,8 @@ proc executeMaterialized*[T: Values](
 proc executeMaterialized*[T: Values](
     con: Connection, query: Query, args: T
 ): QResult[Materialized] {.discardable.} =
-  ## Executes a query with arguments by first preparing a statement,
-  ## then materializing results upfront. Suitable for DML statements
+  ## Executes a query with arguments, reusing a cached prepared statement if
+  ## `con.statementCacheSize` is set, then materializing results upfront. Suitable for DML statements
   ## (``INSERT``, ``UPDATE``, ``DELETE``) and non-streaming queries.
   ## Positional placeholders (`?`, `$1`) bind `args` fields by position;
   ## named placeholders (`$name`) bind by field name of `args` (exact then
@@ -717,8 +757,8 @@ proc executeMaterialized*[T: Values](
   ##     "INSERT INTO t VALUES (?, ?, ?)", (1, "hello", 3.14))
   ##   conn.executeMaterialized(
   ##     "INSERT INTO t VALUES ($id, $name)", (id: 1, name: "hello"))
-  let statement = newStatement(con, query)
-  result = con.executeMaterialized(statement, args)
+  withCachedStatement(con, query, false):
+    result = con.executeMaterialized(stmt, args)
 
 # # ---------------------------------------------------------------------------
 # Pending / step-based execution
@@ -1009,6 +1049,122 @@ proc findColumnField(fieldNames: openArray[string], columnName,
           "' in appendRows to table '" & table & "'")
       result = index
 
+func needsUninitCheck(T: typedesc): bool =
+  when T is Option:
+    needsUninitCheck(typeof(default(T).get()))
+  else:
+    T is Timestamp or T is DateTime
+
+func hasSqlDefaultField[T: object](_: typedesc[T]): bool =
+  var probe: T
+  for _, field in fieldPairs(probe):
+    when hasCustomPragma(field, sqlDefault):
+      return true
+
+template optionBase(T: typedesc): typedesc =
+  when T is Option: typeof(default(T).get()) else: T
+
+proc bulkFieldMatches[T: object](td: TableDescription, column,
+    fieldIndex: int): bool =
+  var probe: T
+  var index = 0
+  for _, field in fieldPairs(probe):
+    if fieldIndex == index:
+      let colType = td.columnType(column)
+      if toDuckType(colType) != seqFieldDuckType(typeof(field)):
+        return false
+      when seqFieldDuckType(typeof(field)) == DuckType.Decimal:
+        when hasCustomPragma(field, duckDecimal):
+          const pragma = decimalPragmaArgs(field)
+          if duckdb_decimal_width(colType.handle) != uint8(pragma[0]) or
+              duckdb_decimal_scale(colType.handle) != uint8(pragma[1]):
+            return false
+        else:
+          if duckdb_decimal_width(colType.handle) != 18'u8 or
+              duckdb_decimal_scale(colType.handle) != 3'u8:
+            return false
+      elif seqFieldDuckType(typeof(field)) == DuckType.Enum:
+        let expected = field_writers.enumLabels[optionBase(typeof(field))]()
+        let actual = colType.enumLabels[]
+        if expected.len != actual.len:
+          return false
+        for i in 0 ..< expected.len:
+          if expected[i] != actual[i]:
+            return false
+      return true
+    inc index
+
+proc canBulkAppend[T: object](td: TableDescription,
+    columnFields: seq[int]): bool =
+  ## True when every table column is matched by an object field of the exact
+  ## same DuckDB logical type, with no `sqlDefault` or missing column.
+  if columnFields.len == 0 or hasSqlDefaultField(T):
+    return false
+  for column, fieldIndex in columnFields:
+    if fieldIndex < 0 or not bulkFieldMatches[T](td, column, fieldIndex):
+      return false
+  result = true
+
+macro isPlainObject(T: typedesc): bool =
+  ## True for objects without inheritance and without `case`/`when` fields, whose
+  ## fields sit at the same offset in every value.
+  let impl = getTypeImpl(getTypeInst(T)[1])
+  proc plain(node: NimNode): bool =
+    if node.kind in {nnkRecCase, nnkRecWhen}:
+      return false
+    for child in node:
+      if not plain(child):
+        return false
+    true
+  newLit(impl.kind == nnkObjectTy and impl[1].kind == nnkEmpty and plain(impl[2]))
+
+func allFieldsWritable[T: object](_: typedesc[T]): bool =
+  var probe: T
+  for _, field in fieldPairs(probe):
+    const kind = fieldDuckType(typeof(field))
+    when kind == DuckType.Invalid:
+      return false
+    else:
+      var column: Vector[kind]
+      when not compiles(writeFieldValue(column, 0, field)):
+        return false
+  true
+
+template bulkRowType(T: typedesc): bool =
+  ## Whether rows of `T` can be written one column at a time. Other rows take
+  ## the row-by-row path.
+  when T is object:
+    when not rowNeedsSchema(T) and isPlainObject(T):
+      const writable = allFieldsWritable(T)
+      writable
+    else:
+      false
+  else:
+    false
+
+proc fillBulkColumn[F](chunk: var DataChunk, column: int, first: ptr F,
+    stride, n: int, table, name: string) =
+  ## Writes `n` values into one column of `chunk`. `first` is the field in the
+  ## first row and `stride` the size of a row.
+  const kind = fieldDuckType(F)
+  var output = initVector[kind](
+    duckdb_data_chunk_get_vector(chunk.rawHandle, column.idx_t), n)
+  for row in 0 ..< n:
+    let value = cast[ptr F](cast[uint](first) + uint(row * stride))
+    when needsUninitCheck(F):
+      checkUninitTemporal(value[], table, name)
+    writeFieldValue(output, row, value[])
+
+proc fillBulkChunk[T: object](chunk: var DataChunk, columnFields: seq[int],
+    rows: openArray[T], start, n: int, table: string) =
+  ## Writes `n` rows of `rows` from `start` into `chunk`, one column at a time.
+  var fieldIndex = 0
+  for name, field in fieldPairs(rows[start]):
+    for column, source in columnFields:
+      if source == fieldIndex:
+        fillBulkColumn(chunk, column, unsafeAddr field, sizeof(T), n, table, name)
+    inc fieldIndex
+
 type
   AppendPlan = object
     ## Per-call mapping from table columns to object fields (or positional
@@ -1016,6 +1172,72 @@ type
     identity: bool           ## True when fields already align with columns.
     columnFields: seq[int]   ## Object rows: column -> field index, -1 = DEFAULT.
     targetTypes: seq[LogicalType]
+    bulk: bool               ## Use the DataChunk fast path for object rows.
+
+  BulkWriter = object
+    ## Reusable DataChunk for the bulk append fast path.
+    chunk: DataChunk
+    started: bool
+
+proc initBulkWriter(plan: AppendPlan): BulkWriter =
+  var columns = newSeq[Column](plan.targetTypes.len)
+  for ci, ltype in plan.targetTypes:
+    columns[ci] = newColumn("", ltype, ci)
+  result.chunk = newDataChunk(columns)
+
+proc appendBulk[T: Values](writer: var BulkWriter, appender: var Appender,
+    plan: AppendPlan, rows: openArray[T], start, n: int, table: string) =
+  when bulkRowType(T):
+    if writer.started:
+      duckdb_data_chunk_reset(writer.chunk.rawHandle)
+    else:
+      writer.started = true
+    writer.chunk.setSize(n)
+    fillBulkChunk(writer.chunk, plan.columnFields, rows, start, n, table)
+    appender.append(writer.chunk)
+
+proc appendBulkOpenArray[T: Values](appender: var Appender, plan: AppendPlan,
+    rows: openArray[T], table: string) =
+  when bulkRowType(T):
+    if rows.len > 0:
+      var writer = initBulkWriter(plan)
+      var base = 0
+      while base < rows.len:
+        let n = min(VECTOR_SIZE, rows.len - base)
+        writer.appendBulk(appender, plan, rows, base, n, table)
+        base += n
+
+proc appendBulkIterator[T: Values](appender: var Appender, plan: AppendPlan,
+    table: string, rows: iterator(): T) =
+  when bulkRowType(T):
+    var writer = initBulkWriter(plan)
+    var buffer = newSeq[T](VECTOR_SIZE)
+    var count = 0
+    for row in rows():
+      buffer[count] = row
+      inc count
+      if count == VECTOR_SIZE:
+        writer.appendBulk(appender, plan, buffer, 0, count, table)
+        count = 0
+    if count > 0:
+      writer.appendBulk(appender, plan, buffer, 0, count, table)
+
+proc appendBulkProducer[T: Values](appender: var Appender, plan: AppendPlan,
+    table: string, produce: proc(emit: proc(row: T) {.closure.}) {.closure.}) =
+  when bulkRowType(T):
+    var writer = initBulkWriter(plan)
+    var buffer = newSeq[T](VECTOR_SIZE)
+    var count = 0
+    let appenderPtr = addr appender
+    let emit = proc(row: T) {.closure.} =
+      buffer[count] = row
+      inc count
+      if count == VECTOR_SIZE:
+        writer.appendBulk(appenderPtr[], plan, buffer, 0, count, table)
+        count = 0
+    produce(emit)
+    if count > 0:
+      writer.appendBulk(appenderPtr[], plan, buffer, 0, count, table)
 
 proc prepareAppendPlan[T: Values](con: Connection, table: string,
     appender: Appender): AppendPlan =
@@ -1044,6 +1266,12 @@ proc prepareAppendPlan[T: Values](con: Connection, table: string,
         raise newException(ValueError,
           "appendRows: field '" & fields[fieldIndex] &
           "' has no matching column in table '" & table & "'")
+    when bulkRowType(T):
+      result.bulk = canBulkAppend[T](td, result.columnFields)
+      if result.bulk:
+        result.targetTypes = newSeq[LogicalType](nCols)
+        for col in 0 ..< nCols:
+          result.targetTypes[col] = td.columnType(col)
   else:
     result.identity = true
 
@@ -1064,6 +1292,53 @@ proc appendRowByPlan[T: Values](appender: var Appender, row: T,
             plan.targetTypes, column, table)
   else:
     appendRowFields(appender, row, plan.targetTypes, table)
+
+proc transactionActive*(con: Connection): bool =
+  ## True when `con` already has an open transaction. Two reads of
+  ## `current_transaction_id()` share an id inside an explicit transaction and
+  ## differ per statement in autocommit mode; a nested BEGIN would instead
+  ## abort the open transaction.
+  try:
+    let first = con.execute("SELECT current_transaction_id()").scalar(DuckType.UBigInt)
+    let second = con.execute("SELECT current_transaction_id()").scalar(DuckType.UBigInt)
+    result = first == second
+  except Exception:
+    # An aborted transaction rejects even this read; leave rollback to caller.
+    result = true
+
+template atomicAppend(con: Connection, appender: var Appender,
+    singleFlush: bool, body: untyped) =
+  ## Runs `body` atomically: starts a transaction when `con` has none open and
+  ## commits on success, rolling back (after clearing `appender`) on failure.
+  ## Inside an existing transaction it runs `body` and leaves commit/rollback
+  ## to the caller.
+  ##
+  ## `singleFlush` says that all rows fit in the appender's buffer. DuckDB then
+  ## writes them in one atomic step when the appender closes, so no transaction
+  ## is needed, which makes small appends much cheaper.
+  if singleFlush or transactionActive(con):
+    try:
+      body
+    except Exception:
+      if cast[ptr duckdbAppender](appender) != nil:
+        discard duckdb_appender_clear(appender)
+      raise
+  else:
+    con.execute("BEGIN TRANSACTION")
+    var committed = false
+    try:
+      body
+      con.execute("COMMIT TRANSACTION")
+      committed = true
+    except Exception:
+      if not committed:
+        if cast[ptr duckdbAppender](appender) != nil:
+          discard duckdb_appender_clear(appender)
+        try:
+          con.execute("ROLLBACK TRANSACTION")
+        except Exception:
+          discard
+      raise
 
 proc appendRows*[T: Values](con: Connection, table: string, ent: openArray[T]) =
   ## Appends tuple or object rows from an `openArray`.
@@ -1087,12 +1362,17 @@ proc appendRows*[T: Values](con: Connection, table: string, ent: openArray[T]) =
   ## is declared); an object field without a matching column raises
   ## `ValueError` before any row is appended. Tuple rows (named or anonymous)
   ## are matched positionally.
-  var appender = newAppender(con, table)
-  let plan = prepareAppendPlan[T](con, table, appender)
-  for row in ent:
-    appendRowByPlan(appender, row, plan, table)
-    appender.endRow()
-  appender.flush()
+  var appender = Appender(nil)
+  con.atomicAppend(appender, singleFlush = ent.len < VECTOR_SIZE):
+    appender = newAppender(con, table)
+    let plan = prepareAppendPlan[T](con, table, appender)
+    if plan.bulk:
+      appendBulkOpenArray(appender, plan, ent, table)
+    else:
+      for row in ent:
+        appendRowByPlan(appender, row, plan, table)
+        appender.endRow()
+    appender.flush()
 
 proc appendRows*[T: Values](
     con: Connection, table: string, rows: iterator(): T) =
@@ -1109,12 +1389,17 @@ proc appendRows*[T: Values](
   ## honoring the `sqlName` field pragma; missing columns get their DEFAULT,
   ## extra fields raise `ValueError` (the plan is validated before the first
   ## row is consumed), and tuples are positional.
-  var appender = newAppender(con, table)
-  let plan = prepareAppendPlan[T](con, table, appender)
-  for row in rows():
-    appendRowByPlan(appender, row, plan, table)
-    appender.endRow()
-  appender.flush()
+  var appender = Appender(nil)
+  con.atomicAppend(appender, singleFlush = false):
+    appender = newAppender(con, table)
+    let plan = prepareAppendPlan[T](con, table, appender)
+    if plan.bulk:
+      appendBulkIterator(appender, plan, table, rows)
+    else:
+      for row in rows():
+        appendRowByPlan(appender, row, plan, table)
+        appender.endRow()
+    appender.flush()
 
 proc appendRows*[T: Values](
     con: Connection, table: string,
@@ -1133,13 +1418,18 @@ proc appendRows*[T: Values](
   ## honoring the `sqlName` field pragma; missing columns get their DEFAULT,
   ## extra fields raise `ValueError` (the plan is validated before the callback
   ## runs), and tuples are positional.
-  var appender = newAppender(con, table)
-  let plan = prepareAppendPlan[T](con, table, appender)
-  let emit = proc(row: T) {.closure.} =
-    appendRowByPlan(appender, row, plan, table)
-    appender.endRow()
-  produce(emit)
-  appender.flush()
+  var appender = Appender(nil)
+  con.atomicAppend(appender, singleFlush = false):
+    appender = newAppender(con, table)
+    let plan = prepareAppendPlan[T](con, table, appender)
+    if plan.bulk:
+      appendBulkProducer(appender, plan, table, produce)
+    else:
+      let emit = proc(row: T) {.closure.} =
+        appendRowByPlan(appender, row, plan, table)
+        appender.endRow()
+      produce(emit)
+    appender.flush()
 
 proc appendRows*[T](con: Connection, table: string, ent: seq[seq[T]]) =
   ## Appends homogeneous rows in vector-sized chunks.
@@ -1147,10 +1437,8 @@ proc appendRows*[T](con: Connection, table: string, ent: seq[seq[T]]) =
   ## Numeric values are written directly into a DataChunk and cross the
   ## appender boundary once per chunk instead of once per cell. Variable-width
   ## values still require DuckDB to copy their bytes into owned storage.
-  con.execute("BEGIN TRANSACTION")
-  var committed = false
   var appender = Appender(nil)
-  try:
+  con.atomicAppend(appender, singleFlush = ent.len < VECTOR_SIZE):
     appender = newAppender(con, table)
     let targetColumns = duckdb_appender_column_count(appender).int
     if ent.len == 0:
@@ -1179,36 +1467,25 @@ proc appendRows*[T](con: Connection, table: string, ent: seq[seq[T]]) =
         appender.append(chunk)
         first += n
       appender.flush()
-    con.execute("COMMIT TRANSACTION")
-    committed = true
-  except Exception:
-    if not committed:
-      if cast[ptr duckdbAppender](appender) != nil:
-        discard duckdb_appender_clear(appender)
-      try:
-        con.execute("ROLLBACK TRANSACTION")
-      except Exception:
-        discard
-    raise
 
 proc appendRows*[T](con: Connection, table: string, ent: seq[seq[Option[T]]]) =
   ## Appends a sequence of sequences of ``Options[T]`` to a specified table in a DuckDB database.
-  var appender = newAppender(con, table)
-  for row in ent:
-    for val in row:
-      appender.append(val)
-    appender.endRow()
-  appender.flush()
+  var appender = Appender(nil)
+  con.atomicAppend(appender, singleFlush = ent.len < VECTOR_SIZE):
+    appender = newAppender(con, table)
+    for row in ent:
+      for val in row:
+        appender.append(val)
+      appender.endRow()
+    appender.flush()
 
 proc appendNimValueRows(
     con: Connection, table: string,
     produce: proc(emit: proc(row: seq[NimValue]) {.closure.}) {.closure.}
 ) =
   ## Shared schema-driven implementation for dynamic row producers.
-  con.execute("BEGIN TRANSACTION")
-  var committed = false
   var appender = Appender(nil)
-  try:
+  con.atomicAppend(appender, singleFlush = false):
     appender = newAppender(con, table)
     var targetTypes: seq[LogicalType]
     for column in appender.columns:
@@ -1222,17 +1499,6 @@ proc appendNimValueRows(
       appender.endRow()
     produce(emit)
     appender.flush()
-    con.execute("COMMIT TRANSACTION")
-    committed = true
-  except Exception:
-    if not committed:
-      if cast[ptr duckdbAppender](appender) != nil:
-        discard duckdb_appender_clear(appender)
-      try:
-        con.execute("ROLLBACK TRANSACTION")
-      except Exception:
-        discard
-    raise
 
 proc appendRows*(con: Connection, table: string, ent: seq[seq[NimValue]]) =
   ## Appends dynamic NimValue rows using the target table schema.

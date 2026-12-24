@@ -22,6 +22,7 @@
 ##
 
 import std/[times, math]
+import std/importutils
 import nint128
 export nint128
 import uuid4
@@ -66,11 +67,69 @@ proc requireInitialized*(dt: DateTime, context: string) {.inline.} =
   if not dt.isInitialized:
     raise newException(ValueError, context)
 
+proc utcDateTime(seconds: int64, nanosecond: NanosecondRange): DateTime {.inline.} =
+  ## Decodes `seconds` since the epoch plus `nanosecond` into a UTC `DateTime`,
+  ## computing the civil fields directly instead of through `inZone`.
+  when compiles((block:
+      privateAccess(DateTime)
+      var probe: DateTime
+      probe.year = 1
+      probe.monthZero = 1
+      probe.monthdayZero = 1
+      probe.hour = 0
+      probe.minute = 0
+      probe.second = 0
+      probe.nanosecond = 0
+      probe.weekday = dMon
+      probe.yearday = 0
+      probe.isDst = false
+      probe.timezone = utc()
+      probe.utcOffset = 0)):
+    const SecondsPerDay = 86_400'i64
+    let epochDay = floorDiv(seconds, SecondsPerDay)
+    let sod = seconds - epochDay * SecondsPerDay
+    let hour = int(sod div 3600)
+    let minute = int((sod - hour.int64 * 3600) div 60)
+    let second = int(sod - hour.int64 * 3600 - minute.int64 * 60)
+
+    # Howard Hinnant's days-to-civil algorithm.
+    let z = epochDay + 719468
+    let era = floorDiv(z, 146097'i64)
+    let doe = z - era * 146097
+    let yoe = (doe - doe div 1460 + doe div 36524 - doe div 146096) div 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe div 4 - yoe div 100)
+    let mp = (5 * doy + 2) div 153
+    let day = int(doy - (153 * mp + 2) div 5 + 1)
+    let month = int(mp + (if mp < 10: 3 else: -9))
+    let year = int(y + (if month <= 2: 1 else: 0))
+    let leap = year mod 4 == 0 and (year mod 100 != 0 or year mod 400 == 0)
+    let yearday =
+      if month <= 2: int(doy) - 306
+      else: int(doy) + 59 + ord(leap)
+
+    privateAccess(DateTime)
+    result = DateTime()
+    result.year = year
+    result.monthZero = month
+    result.monthdayZero = day
+    result.hour = hour
+    result.minute = minute
+    result.second = second
+    result.nanosecond = nanosecond
+    result.weekday = WeekDay(floorMod(epochDay + 3, 7'i64))
+    result.yearday = yearday
+    result.isDst = false
+    result.timezone = utc()
+    result.utcOffset = 0
+  else:
+    initTime(seconds, nanosecond).utc
+
 proc fromTimestamp*(val: int64): Timestamp {.inline.} =
   ## Decodes `val` microseconds since the Unix epoch into a `Timestamp`.
-  let (seconds, microseconds) = divMod(val, 1_000_000)
-  let dt = fromUnix(seconds).inZone(utc()) + initDuration(microseconds = microseconds)
-  Timestamp(dt)
+  let seconds = floorDiv(val, 1_000_000)
+  let micros = floorMod(val, 1_000_000)
+  Timestamp(utcDateTime(seconds, NanosecondRange(micros.int * 1_000)))
 
 proc fromTimestamp*(val: duckdb_timestamp): Timestamp {.inline.} =
   ## Decodes a DuckDB `duckdb_timestamp` (microseconds since epoch) into a `Timestamp`.
@@ -100,8 +159,7 @@ proc toDatetime*(val: DateTime): duckdb_date {.inline.} =
 
 proc fromDatetime*(val: int32): DateTime {.inline.} =
   ## Decodes `val` days since the Unix epoch into a `DateTime` at midnight UTC.
-  let seconds = convert(Days, Seconds, val)
-  fromUnix(seconds).inZone(utc())
+  utcDateTime(val.int64 * 86_400, 0)
 
 proc fromDatetime*(val: duckdb_date): DateTime {.inline.} =
   ## Decodes a DuckDB `duckdb_date` into a `DateTime` at midnight UTC.
@@ -169,7 +227,7 @@ proc fromInterval*(val: duckdb_interval): TimeInterval {.inline.} =
 
 proc fromDuckDate*(days: int32): DateTime {.inline.} =
   ## Decodes a COUNT-based DuckDB `DATE` (days since epoch) into a `DateTime`.
-  fromUnix(0).inZone(utc()) + initDuration(days = days.int)
+  fromDatetime(days)
 
 proc fromDuckTime*(micros: int64): Time {.inline.} =
   ## Decodes a COUNT-based DuckDB `TIME` (micros since midnight) into a `Time`.
@@ -187,20 +245,19 @@ proc fromDuckTimestampS*(raw: int64): DateTime {.inline.} =
   let epochDay = floorDiv(raw, 86_400)
   if epochDay < -maxEpochDay or epochDay > maxEpochDay:
     return default(DateTime)
-  fromUnix(raw).inZone(utc())
+  utcDateTime(raw, 0)
 
 proc fromDuckTimestampMs*(raw: int64): DateTime {.inline.} =
   ## Decodes a COUNT-based DuckDB `TIMESTAMP_MS` (milliseconds since epoch).
-  let (s, ms) = divmod(raw, 1000)
-  fromUnix(s).inZone(utc()) + initDuration(milliseconds = ms)
+  let s = floorDiv(raw, 1_000)
+  let ms = floorMod(raw, 1_000)
+  utcDateTime(s, NanosecondRange(ms.int * 1_000_000))
 
 proc fromDuckTimestampNs*(raw: int64): DateTime {.inline.} =
   ## Decodes a COUNT-based DuckDB `TIMESTAMP_NS` (nanoseconds since epoch).
-  let
-    (s, ns) = divMod(raw, 1_000_000_000)
-    us = ns div 1000
-    nsRem = ns mod 1000
-  fromUnix(s).inZone(utc()) + initDuration(microseconds = us, nanoseconds = nsRem)
+  let s = floorDiv(raw, 1_000_000_000)
+  let ns = floorMod(raw, 1_000_000_000)
+  utcDateTime(s, NanosecondRange(ns))
 
 proc fromDuckTimeTz*(raw: int64): ZonedTime {.inline.} =
   ## Decodes a DuckDB `TIME WITH TIME ZONE` into a `ZonedTime`, applying the
@@ -217,6 +274,13 @@ proc fromDuckTimestampTz*(raw: int64): ZonedTime {.inline.} =
   let s = floorDiv(raw, 1_000_000)
   let us = floorMod(raw, 1_000_000)
   ZonedTime(time: initTime(s, us * 1_000), utcOffset: 0, isDst: false)
+
+proc fromDuckTimestampTzNs*(raw: int64): ZonedTime {.inline.} =
+  ## Decodes a DuckDB `TIMESTAMPTZ_NS`: nanoseconds since epoch in UTC.
+  ## `utcOffset` is always 0 on read, as for `TIMESTAMPTZ`.
+  let s = floorDiv(raw, 1_000_000_000)
+  let ns = floorMod(raw, 1_000_000_000)
+  ZonedTime(time: initTime(s, ns), utcOffset: 0, isDst: false)
 
 proc fromDuckUuid*(raw: duckdb_hugeint): Uuid {.inline.} =
   ## Decodes a DuckDB `UUID` (stored as a big-endian 128-bit int). DuckDB
@@ -251,17 +315,15 @@ proc fromDuckDecimal*(scale, width: int8, data: pointer, i: int): DecimalType {.
   ## Decodes the `i`-th `DECIMAL(scale, width)` value from a raw column
   ## buffer `data`. The storage width selects the in-buffer integer size:
   ## ≤4 int16, ≤9 int32, ≤18 int64, else a duckdb hugeint.
-  var val: Int128
-  if width <= 4:
-    val = i128(cast[ptr UncheckedArray[int16]](data)[i])
-  elif width <= 9:
-    val = i128(cast[ptr UncheckedArray[int32]](data)[i])
-  elif width <= 18:
-    val = i128(cast[ptr UncheckedArray[int64]](data)[i])
+  if width <= 18:
+    let raw =
+      if width <= 4: cast[ptr UncheckedArray[int16]](data)[i].int64
+      elif width <= 9: cast[ptr UncheckedArray[int32]](data)[i].int64
+      else: cast[ptr UncheckedArray[int64]](data)[i]
+    newDecimalFromInt(raw, scale)
   else:
     let raw = cast[ptr UncheckedArray[duckdb_hugeint]](data)[i]
-    val = fromHugeInt(raw)
-  newDecimal(formatDuckDecimal(val, scale))
+    newDecimal(formatDuckDecimal(fromHugeInt(raw), scale))
 
 proc appendDuckDecimal*(dest: var string, raw: Int128, scale: int8) =
   ## Appends an unscaled DuckDB DECIMAL value without constructing DecimalType.
@@ -297,6 +359,23 @@ proc formatDuckDecimal*(raw: Int128, scale: int8): string =
 # Inverse encoders — write path for Vector[kt][] =
 # ---------------------------------------------------------------------------
 
+proc toNanosSinceEpoch(unix: int64, nanosecond: int,
+                       what: static string): int64 {.inline.} =
+  ## Packs a Unix second count and nanosecond into 64-bit nanoseconds since the
+  ## epoch, raising `ValueError` outside the representable years 1677 to 2262.
+  const Billion = 1_000_000_000'i64
+  var s = unix
+  var ns = int64(nanosecond)
+  if s < 0: # count from the next second, so the lowest value does not overflow
+    inc s
+    ns -= Billion
+  const (maxS, maxNs) = (high(int64) div Billion, high(int64) mod Billion)
+  if s > maxS or s < -maxS or (s == maxS and ns > maxNs) or
+      (s == -maxS and ns < -maxNs):
+    raise newException(ValueError,
+      "time is out of range for " & what & " (years 1677 to 2262)")
+  s * Billion + ns
+
 proc toDuckTimestampS*(val: DateTime): int64 {.inline.} =
   ## Encodes `val` as a COUNT-based DuckDB `TIMESTAMP_S` (seconds since epoch).
   ## Raises `ValueError` for an uninitialized `DateTime`.
@@ -315,11 +394,12 @@ proc toDuckTimestampMs*(val: DateTime): int64 {.inline.} =
 
 proc toDuckTimestampNs*(val: DateTime): int64 {.inline.} =
   ## Encodes `val` as a COUNT-based DuckDB `TIMESTAMP_NS` (nanoseconds since epoch).
-  ## Raises `ValueError` for an uninitialized `DateTime`.
+  ## Raises `ValueError` for an uninitialized `DateTime` or a time outside the
+  ## years 1677 to 2262 that 64-bit nanoseconds can hold.
   requireInitialized(val,
     "cannot encode an uninitialized DateTime/Timestamp value as TIMESTAMP_NS")
   let t = val.inZone(utc()).toTime
-  t.toUnix * 1_000_000_000 + t.nanosecond
+  toNanosSinceEpoch(t.toUnix, t.nanosecond, "TIMESTAMP_NS")
 
 proc toDuckTimeTz*(val: ZonedTime): int64 {.inline.} =
   ## Encodes a `ZonedTime` as a DuckDB `TIME WITH TIME ZONE`, packing the
@@ -334,6 +414,12 @@ proc toDuckTimestampTz*(val: ZonedTime): int64 {.inline.} =
   ## display metadata and is not applied; convert a wall-clock time to an
   ## instant first if needed.
   val.time.toUnix * 1_000_000 + (val.time.nanosecond div 1_000)
+
+proc toDuckTimestampTzNs*(val: ZonedTime): int64 {.inline.} =
+  ## Encodes the instant `val.time` as a DuckDB `TIMESTAMPTZ_NS`. `utcOffset`
+  ## is not applied, as for `TIMESTAMPTZ`. Raises `ValueError` outside the
+  ## years 1677 to 2262, which is all that 64-bit nanoseconds can hold.
+  toNanosSinceEpoch(val.time.toUnix, val.time.nanosecond, "TIMESTAMPTZ_NS")
 
 proc toDuckUuid*(val: Uuid): duckdb_hugeint {.inline.} =
   ## Encodes a `Uuid` as the DuckDB `UUID` int (big-endian with bit 63 of the

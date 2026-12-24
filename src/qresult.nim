@@ -61,7 +61,7 @@ import std/[tables, math, times, strformat, macros, locks, options]
 import nint128
 import uuid4
 
-import /[ffi, types, codec]
+import /[ffi, types, codec, exceptions]
 import /compatibility/decimal_compat
 import /tools/wrench
 
@@ -301,12 +301,22 @@ proc newColumn*(name: string, ltype: LogicalType, idx = 0): Column =
              cast[DuckType](duckdb_enum_internal_type(ltype.handle))
            else: DuckType.Invalid)
 
+proc nextChunk*(raw: duckdb_result): duckdb_data_chunk =
+  ## Fetches the next chunk of `raw`, or nil at the end of the result. DuckDB
+  ## also returns nil when the query fails while running, so the result's error
+  ## is checked here: raises `OperationError` instead of ending early.
+  result = duckdb_fetch_chunk(raw)
+  if result == nil:
+    let msg = duckdb_result_error(raw.addr)
+    if msg != nil and msg[0] != '\0':
+      raise newException(OperationError, "fetch chunk: " & $msg)
+
 proc drainInto(q: var QResult[Materialized], raw: duckdb_result) =
   ## Fetches and stores every chunk of `raw` into `q`. Does not destroy `raw`
   ## — the caller owns the handle and destroys it (a copy here would leave the
   ## caller's `internal_data` dangling).
   while true:
-    let chunkH = duckdb_fetch_chunk(raw)
+    let chunkH = nextChunk(raw)
     if chunkH == nil: break
     let c = newDataChunk(chunkH, q.meta)
     q.chunks.add(c)
@@ -317,8 +327,10 @@ proc newQResult*(_: typedesc[QResult[Materialized]], raw: duckdb_result): QResul
   ## the DuckDB result handle. Use `execute` / `executeMaterialized` instead.
   result.meta = newChunkMeta(raw)
   result.rowsChanged = duckdb_rows_changed(raw.addr).int
-  drainInto(result, raw)
-  duckdb_destroy_result(raw.addr)
+  try:
+    drainInto(result, raw)
+  finally:
+    duckdb_destroy_result(raw.addr)
 
 proc newQResult*(_: typedesc[QResult[Streaming]], raw: duckdb_result): QResult[Streaming] =
   ## Wraps a streaming `raw` result; chunks are fetched lazily by `items`.
@@ -337,8 +349,13 @@ iterator items*(res: QResult[Streaming]): DataChunk =
   ## `duckdb_result` is released exactly once by `=destroy` on `res.handle`
   ## when `res` goes out of scope — this iterator does not destroy the handle
   ## itself, so early `break` is safe and there is no double-free risk.
+  ##
+  ## Raises `OperationError` if the query fails while it is being read; chunks
+  ## already yielded stay valid. The stream must be read to the end or
+  ## destroyed before `con` runs another query: DuckDB 2.x refuses the new
+  ## query, 1.x runs it and closes the stream, which then raises here.
   while true:
-    let raw = duckdb_fetch_chunk(res.handle.raw)
+    let raw = nextChunk(res.handle.raw)
     if raw == nil: break
     yield newDataChunk(raw, res.meta)
 
@@ -567,6 +584,25 @@ proc bindAs*(c: DataChunk, name: string, kt: static DuckType): Vector[kt] {.inli
 # scalar-function input/output binding.
 # ---------------------------------------------------------------------------
 
+template rawData*[kt: static DuckType](v: Vector[kt]): untyped =
+  ## `openArray` over a fixed-width vector's raw buffer (no per-row validity
+  ## check or decode). Fixed-width means integer/float/boolean kinds.
+  when kt in DuckPrimitiveKind or kt == DuckType.Boolean:
+    toOpenArray(cast[ptr UncheckedArray[nimOf(kt)]](v.data), 0,
+                v.len - 1)
+  else:
+    {.error: "rawData only supports fixed-width kinds; got " & $kt.}
+
+proc setString*[kt: static DuckType](v: var Vector[kt], i: int,
+                                     data: pointer, length: int) {.inline.} =
+  ## Writes row `i` of a VARCHAR/BIT/BLOB vector from a raw byte buffer without
+  ## allocating a Nim `string`; DuckDB copies the bytes into the vector.
+  when kt in DuckStringKind or kt in DuckBlobKind:
+    duckdb_vector_assign_string_element_len(v.vec, i.idx_t,
+      cast[cstring](data), length.idx_t)
+  else:
+    {.error: "setString only supports VARCHAR/BIT/BLOB vectors; got " & $kt.}
+
 proc initVector*[kt: static DuckType](
     vec: duckdb_vector, length: int
   ): Vector[kt] {.inline.} =
@@ -603,7 +639,7 @@ proc vector*[kt: static DuckType](
 template nimOf*(kt: static DuckType): typedesc =
   ## The Nim scalar type a `Vector[kt]` element reads/writes as, e.g.
   ## `nimOf(DuckType.BigInt) is int64`. Complex kinds map to `void`; use the
-  ## typed container views from the `complex` module instead.
+  ## typed container views from the `nested` module instead.
   when kt == DuckType.Boolean: bool
   elif kt in DuckIntegerKind:
     when kt == DuckType.TinyInt: int8
@@ -616,7 +652,7 @@ template nimOf*(kt: static DuckType): typedesc =
     else: uint64
   elif kt == DuckType.Float: float32
   elif kt == DuckType.Double: float64
-  elif kt in DuckStringKind: string
+  elif kt in DuckStringKind or kt == DuckType.Bignum: string
   elif kt in DuckBlobKind: seq[byte]
   elif kt == DuckType.HugeInt: Int128
   elif kt == DuckType.UHugeInt: UInt128
@@ -628,10 +664,12 @@ template nimOf*(kt: static DuckType): typedesc =
   elif kt in {DuckType.TimestampS, DuckType.TimestampMs, DuckType.TimestampNs,
               DuckType.Date}:
     DateTime
-  elif kt in {DuckType.Time, DuckType.TimeTz, DuckType.TimestampTz}:
-    when kt == DuckType.Time: Time
+  elif kt in {DuckType.Time, DuckType.TimeNs, DuckType.TimeTz,
+              DuckType.TimestampTz, DuckType.TimestampTzNs}:
+    when kt == DuckType.Time or kt == DuckType.TimeNs: Time
     elif kt == DuckType.TimeTz: ZonedTime
     else: ZonedTime
+  elif kt == DuckType.Variant: void
   elif kt in DuckComplexKind:
     void
 
@@ -645,11 +683,11 @@ template rawVectorTypeOf*(kt: static DuckType): typedesc =
     uint8
   elif kt in DuckPrimitiveKind:
     nimOf(kt)
-  elif kt in DuckStringKind or kt in DuckBlobKind:
+  elif kt in DuckStringKind or kt in DuckBlobKind or kt == DuckType.Bignum:
     duckdb_string_t
   elif kt in {DuckType.Timestamp, DuckType.TimestampS, DuckType.TimestampMs,
               DuckType.TimestampNs, DuckType.Time, DuckType.TimeTz,
-              DuckType.TimestampTz}:
+              DuckType.TimestampTz, DuckType.TimestampTzNs}:
     int64
   elif kt == DuckType.Date:
     int32
@@ -720,6 +758,85 @@ proc decodeDuckBlob*(s: ptr duckdb_string_t): seq[byte] {.inline.} =
     return @[]
   result = newSeq[byte](ln)
   copyMem(addr result[0], src, ln)
+
+proc decodeDuckBit*(s: ptr duckdb_string_t): string =
+  ## Decodes a BIT slot into a string of `'0'`/`'1'`. DuckDB stores a padding
+  ## byte followed by packed bits, most significant bit first; the padding
+  ## bits are unused leading bits of the first data byte.
+  let (src, ln) = rawStringView(s)
+  if ln <= 1:
+    return ""
+  let p = cast[ptr UncheckedArray[uint8]](src)
+  let pad = int(p[0])
+  let bits = (ln - 1) * 8 - pad
+  if bits <= 0:
+    return ""
+  result = newStringOfCap(bits)
+  for j in 0 ..< bits:
+    let bitIdx = pad + j
+    let b = p[1 + (bitIdx shr 3)]
+    result.add(if (b and (1'u8 shl (7 - (bitIdx and 7)))) != 0: '1' else: '0')
+
+proc encodeDuckBit*(bits: string): string =
+  ## Encodes a string of `'0'`/`'1'` into DuckDB's BIT storage format. Raises
+  ## `ValueError` for an empty string or any other character, as DuckDB does.
+  if bits.len == 0:
+    raise newException(ValueError, "a BIT value needs at least one bit")
+  for ch in bits:
+    if ch notin {'0', '1'}:
+      raise newException(ValueError, "invalid character in BIT value: " & bits)
+  let pad = (8 - (bits.len mod 8)) mod 8
+  let nbytes = (bits.len + pad) div 8
+  result = newString(1 + nbytes)
+  result[0] = char(pad)
+  for j in 1 ..< result.len:
+    result[j] = char(0xFF) # padding bits are set to 1
+  for k, ch in bits:
+    if ch == '0':
+      let bitIdx = pad + k
+      let idx = 1 + (bitIdx shr 3)
+      result[idx] = char(uint8(result[idx]) and not (1'u8 shl (7 - (bitIdx and 7))))
+
+proc decodeDuckBignum*(s: ptr duckdb_string_t): string =
+  ## Decodes a BIGNUM slot into its exact decimal string. DuckDB stores a
+  ## 3-byte header (sign bit and length) followed by big-endian magnitude
+  ## bytes, bitwise-inverted when negative.
+  let (src, ln) = rawStringView(s)
+  let p = cast[ptr UncheckedArray[uint8]](src)
+  let isNegative = (p[0] and 0x80'u8) == 0
+  var limbs: seq[uint32] # little-endian base-1e9 decimal limbs
+  for k in 3 ..< ln:
+    var carry = uint64(if isNegative: not p[k] else: p[k])
+    var j = 0
+    while j < limbs.len:
+      let cur = uint64(limbs[j]) * 256'u64 + carry
+      limbs[j] = uint32(cur mod 1_000_000_000'u64)
+      carry = cur div 1_000_000_000'u64
+      inc j
+    while carry > 0:
+      limbs.add(uint32(carry mod 1_000_000_000'u64))
+      carry = carry div 1_000_000_000'u64
+  while limbs.len > 0 and limbs[^1] == 0:
+    limbs.setLen(limbs.len - 1)
+  if limbs.len == 0:
+    return "0"
+  if isNegative:
+    result = "-"
+  result.add($limbs[^1])
+  for j in countdown(limbs.len - 2, 0):
+    let chunk = $limbs[j]
+    for _ in chunk.len ..< 9:
+      result.add '0'
+    result.add chunk
+
+proc fromDuckTimeNs*(nanos: int64): Time {.inline.} =
+  ## Decodes a DuckDB `TIME_NS` (nanoseconds since midnight) into a `Time`.
+  let seconds = nanos div 1_000_000_000
+  initTime(seconds, (nanos mod 1_000_000_000).int)
+
+proc toDuckTimeNs*(val: Time): int64 {.inline.} =
+  ## Encodes a `Time` as DuckDB `TIME_NS` nanoseconds since midnight.
+  val.toUnix * 1_000_000_000'i64 + int64(val.nanosecond)
 
 proc takeDuckVarchar*(s: cstring): string {.inline.} =
   ## Copies and releases a DuckDB-owned C string.
@@ -802,8 +919,12 @@ proc readAt*[kt: static DuckType](v: ptr Vector[kt], i: int): nimOf(kt) {.inline
     if validAt(v[], i): raw else: default(nimOf(kt))
   elif kt == DuckType.Boolean:
     bool(cast[ptr UncheckedArray[uint8]](v[].data)[i])
+  elif kt == DuckType.Bit:
+    decodeDuckBit(addr cast[ptr UncheckedArray[duckdb_string_t]](v[].data)[i])
   elif kt in DuckStringKind:
     decodeDuckString(addr cast[ptr UncheckedArray[duckdb_string_t]](v[].data)[i])
+  elif kt == DuckType.Bignum:
+    decodeDuckBignum(addr cast[ptr UncheckedArray[duckdb_string_t]](v[].data)[i])
   elif kt in DuckBlobKind:
     decodeDuckBlob(addr cast[ptr UncheckedArray[duckdb_string_t]](v[].data)[i])
   elif kt == DuckType.Timestamp:
@@ -818,10 +939,14 @@ proc readAt*[kt: static DuckType](v: ptr Vector[kt], i: int): nimOf(kt) {.inline
     fromDuckDate(cast[ptr UncheckedArray[int32]](v[].data)[i])
   elif kt == DuckType.Time:
     fromDuckTime(cast[ptr UncheckedArray[int64]](v[].data)[i])
+  elif kt == DuckType.TimeNs:
+    fromDuckTimeNs(cast[ptr UncheckedArray[int64]](v[].data)[i])
   elif kt == DuckType.TimeTz:
     fromDuckTimeTz(cast[ptr UncheckedArray[int64]](v[].data)[i])
   elif kt == DuckType.TimestampTz:
     fromDuckTimestampTz(cast[ptr UncheckedArray[int64]](v[].data)[i])
+  elif kt == DuckType.TimestampTzNs:
+    fromDuckTimestampTzNs(cast[ptr UncheckedArray[int64]](v[].data)[i])
   elif kt == DuckType.HugeInt:
     fromHugeInt(cast[ptr UncheckedArray[duckdb_hugeint]](v[].data)[i])
   elif kt == DuckType.UHugeInt:
@@ -857,18 +982,25 @@ proc `[]=`*[kt: static DuckType](v: var Vector[kt], i: int, val: nimOf(kt)) {.in
     cast[ptr UncheckedArray[nimOf(kt)]](v.data)[i] = val
   elif kt == DuckType.Boolean:
     cast[ptr UncheckedArray[uint8]](v.data)[i] = uint8(val)
+  elif kt == DuckType.Bit:
+    let raw = encodeDuckBit(val)
+    duckdb_vector_assign_string_element_len(v.vec, i.idx_t, raw.cstring, raw.len.idx_t)
   elif kt in DuckStringKind:
     duckdb_vector_assign_string_element_len(v.vec, i.idx_t, val.cstring, val.len.idx_t)
   elif kt in DuckBlobKind:
     duckdb_vector_assign_string_element_len(v.vec, i.idx_t,
       cast[cstring](if val.len > 0: cast[pointer](val[0].addr) else: nil),
       val.len.idx_t)
+  elif kt == DuckType.Bignum:
+    {.error: "Vector[Bignum] does not support `[]=`; cast the decimal string in SQL."}
   elif kt == DuckType.Timestamp:
     cast[ptr UncheckedArray[int64]](v.data)[i] = toTimestamp(val).micros
   elif kt == DuckType.Date:
     cast[ptr UncheckedArray[int32]](v.data)[i] = toDatetime(val).days
   elif kt == DuckType.Time:
     cast[ptr UncheckedArray[int64]](v.data)[i] = toTime(val).micros
+  elif kt == DuckType.TimeNs:
+    cast[ptr UncheckedArray[int64]](v.data)[i] = toDuckTimeNs(val)
   elif kt == DuckType.Interval:
     cast[ptr UncheckedArray[duckdb_interval]](v.data)[i] = toInterval(val)
   elif kt == DuckType.HugeInt:
@@ -887,6 +1019,8 @@ proc `[]=`*[kt: static DuckType](v: var Vector[kt], i: int, val: nimOf(kt)) {.in
     cast[ptr UncheckedArray[int64]](v.data)[i] = toDuckTimeTz(val)
   elif kt == DuckType.TimestampTz:
     cast[ptr UncheckedArray[int64]](v.data)[i] = toDuckTimestampTz(val)
+  elif kt == DuckType.TimestampTzNs:
+    cast[ptr UncheckedArray[int64]](v.data)[i] = toDuckTimestampTzNs(val)
   elif kt == DuckType.Decimal:
     let huge = toHugeInt(toDuckDecimal(val, v.width, v.scale))
     # `huge.lower` is the low 64 bits of the (sign-extended) unscaled value;
@@ -1030,6 +1164,9 @@ proc append*[kt: static DuckType](
     cast[ptr UncheckedArray[nimOf(kt)]](cv[].data)[row] = val
   elif kt == DuckType.Boolean:
     cast[ptr UncheckedArray[uint8]](cv[].data)[row] = uint8(val)
+  elif kt == DuckType.Bit:
+    var w = cv[].bindAs(kt)
+    w[row] = val
   elif kt in DuckStringKind or kt in DuckBlobKind:
     duckdb_vector_assign_string_element_len(
       cv[].vec, row.idx_t, val.cstring, val.len.idx_t)
