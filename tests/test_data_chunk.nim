@@ -1,8 +1,8 @@
 import unittest2
-import std/[times]
+import std/[strutils, times]
 import nint128
 import uuid4
-import ../src/[database, query, qresult, types, codec]
+import ../src/[database, query, qresult, types, codec, ffi]
 
 suite "DataChunk read-only API":
   test "chunk vector access + bindAs":
@@ -506,69 +506,68 @@ suite "Duck decimal formatting":
       check appended == expected
       check formatDuckDecimal(raw, scale) == expected
 
-when defined(i386) or defined(amd64):
-  import decimal
+import ../src/compatibility/decimal_compat  # DecimalType on every target
 
-  suite "DataChunk write []= — decimal":
-    test "decimal round-trip via appender":
-      let conn = newDatabase().connect()
-      conn.execute("CREATE TABLE dec_insert (d DECIMAL(6, 3))")
-      var app = newAppender(conn, "dec_insert")
-      let chunk = newDataChunk(app)
-      chunk.setSize(3)
-      var w = chunk.bindAs(0, DuckType.Decimal)
-      w[0] = newDecimal("12.345")
-      w[1] = newDecimal("-6.789")
-      w[2] = newDecimal("0.001")
-      app.append(chunk)
-      app.close()
+suite "DataChunk write []= — decimal":
+  test "decimal round-trip via appender":
+    let conn = newDatabase().connect()
+    conn.execute("CREATE TABLE dec_insert (d DECIMAL(6, 3))")
+    var app = newAppender(conn, "dec_insert")
+    let chunk = newDataChunk(app)
+    chunk.setSize(3)
+    var w = chunk.bindAs(0, DuckType.Decimal)
+    w[0] = newDecimal("12.345")
+    w[1] = newDecimal("-6.789")
+    w[2] = newDecimal("0.001")
+    app.append(chunk)
+    app.close()
 
-      let r = conn.execute("SELECT * FROM dec_insert ORDER BY d")
-      for ck in r:
-        let v = ck.bindAs(0, DuckType.Decimal)
-        check $(v[0]) == "-6.789"
-        check $(v[1]) == "0.001"
-        check $(v[2]) == "12.345"
+    let r = conn.execute("SELECT * FROM dec_insert ORDER BY d")
+    for ck in r:
+      let v = ck.bindAs(0, DuckType.Decimal)
+      check $(v[0]) == "-6.789"
+      check $(v[1]) == "0.001"
+      check $(v[2]) == "12.345"
 
-    test "decimal borrowDecimal is zero-alloc raw view":
-      let conn = newDatabase().connect()
-      conn.execute("CREATE TABLE dec_borrow (d DECIMAL(6, 3))")
-      var app = newAppender(conn, "dec_borrow")
-      let chunk = newDataChunk(app)
-      chunk.setSize(3)
-      var w = chunk.bindAs(0, DuckType.Decimal)
-      w[0] = newDecimal("12.345")
-      w[1] = newDecimal("-6.789")
-      w[2] = newDecimal("0.001")
-      let (raw0, wid, scl) = w.borrowDecimal(0)
-      let (raw1, _, _) = w.borrowDecimal(1)
-      let (raw2, _, _) = w.borrowDecimal(2)
-      check wid == 6'i8
-      check scl == 3'i8
-      check raw0 == toDuckDecimal(newDecimal("12.345"), 6'i8, 3'i8)
-      check raw1 == toDuckDecimal(newDecimal("-6.789"), 6'i8, 3'i8)
-      check raw2 == toDuckDecimal(newDecimal("0.001"), 6'i8, 3'i8)
+  test "decimal borrowDecimal is zero-alloc raw view":
+    let conn = newDatabase().connect()
+    conn.execute("CREATE TABLE dec_borrow (d DECIMAL(6, 3))")
+    var app = newAppender(conn, "dec_borrow")
+    let chunk = newDataChunk(app)
+    chunk.setSize(3)
+    var w = chunk.bindAs(0, DuckType.Decimal)
+    w[0] = newDecimal("12.345")
+    w[1] = newDecimal("-6.789")
+    w[2] = newDecimal("0.001")
+    let (raw0, wid, scl) = w.borrowDecimal(0)
+    let (raw1, _, _) = w.borrowDecimal(1)
+    let (raw2, _, _) = w.borrowDecimal(2)
+    check wid == 6'i8
+    check scl == 3'i8
+    check raw0 == toDuckDecimal(newDecimal("12.345"), 6'i8, 3'i8)
+    check raw1 == toDuckDecimal(newDecimal("-6.789"), 6'i8, 3'i8)
+    check raw2 == toDuckDecimal(newDecimal("0.001"), 6'i8, 3'i8)
 
-    test "raw decimal formatter preserves negative sub-unit values":
-      check formatDuckDecimal(toDuckDecimal(newDecimal("-0.42"), 6'i8, 2'i8), 2'i8) == "-0.42"
-      check formatDuckDecimal(toDuckDecimal(newDecimal("12"), 6'i8, 0'i8), 0'i8) == "12"
+  test "raw decimal formatter preserves negative sub-unit values":
+    check formatDuckDecimal(toDuckDecimal(newDecimal("-0.42"), 6'i8, 2'i8), 2'i8) == "-0.42"
+    check formatDuckDecimal(toDuckDecimal(newDecimal("12"), 6'i8, 0'i8), 0'i8) == "12"
 
-    test "decimal appendValues round-trip":
-      let conn = newDatabase().connect()
-      conn.execute("CREATE TABLE dec_app (d DECIMAL(6, 3))")
-      var app = newAppender(conn, "dec_app")
-      let chunk = newDataChunk(app)
-      chunk.setSize(3)
-      var w = chunk.bindAs(0, DuckType.Decimal)
-      w.appendValues(@[newDecimal("12.345"), newDecimal("-6.789"), newDecimal("0.001")])
-      app.append(chunk)
-      app.close()
-      let r = conn.execute("SELECT * FROM dec_app ORDER BY d")
-      for ck in r:
-        let v = ck.bindAs(0, DuckType.Decimal)
-        check $(v[0]) == "-6.789"
-        check $(v[1]) == "0.001"
-        check $(v[2]) == "12.345"
+  test "decimal appendValues round-trip":
+    let conn = newDatabase().connect()
+    conn.execute("CREATE TABLE dec_app (d DECIMAL(6, 3))")
+    var app = newAppender(conn, "dec_app")
+    let chunk = newDataChunk(app)
+    chunk.setSize(3)
+    var w = chunk.bindAs(0, DuckType.Decimal)
+    w.appendValues(@[newDecimal("12.345"), newDecimal("-6.789"), newDecimal("0.001")])
+    app.append(chunk)
+    app.close()
+    let r = conn.execute("SELECT * FROM dec_app ORDER BY d")
+    for ck in r:
+      let v = ck.bindAs(0, DuckType.Decimal)
+      check $(v[0]) == "-6.789"
+      check $(v[1]) == "0.001"
+      check $(v[2]) == "12.345"
 
 # ---------------------------------------------------------------------------
 # setSize edges
@@ -1118,10 +1117,36 @@ suite "Empty / boundary cases":
     w[0] = ""
     check w[0] == ""
 
-  test "Very large DataChunk setSize (100k rows)":
+  test "DataChunk setSize is bounded by VECTOR_SIZE":
+    # A chunk holds one DuckDB vector. Beyond VECTOR_SIZE DuckDB silently
+    # keeps the old size (and later writes would overflow its buffer), so
+    # setSize must refuse instead.
     let cols = @[newColumn("i", newLogicalType(DuckType.BigInt))]
     var c = newDataChunk(cols)
-    c.setSize(100_000)
-    check c.len == 100_000
+    c.setSize(VECTOR_SIZE)
+    check c.len == VECTOR_SIZE
     let w = c.bindAs(0, DuckType.BigInt)
-    check w.len == 100_000
+    check w.len == VECTOR_SIZE
+    expect ValueError:
+      c.setSize(VECTOR_SIZE + 1)
+    expect ValueError:
+      c.setSize(-1)
+    check c.len == VECTOR_SIZE
+    expect ValueError:
+      discard newDataChunk("i", newSeq[int64](VECTOR_SIZE + 1))
+
+  test "raw set_size past capacity is survivable (why setSize checks it)":
+    # Bypasses setSize's check on purpose. DuckDB 2.x raises an
+    # InternalException, which captures a stack trace, swallows it in the C
+    # API and keeps the old size; cross builds once segfaulted in that capture
+    # (see tools/cross/backtrace_shim.c). DuckDB 1.x does not check and stores
+    # the size, which later writes would overflow.
+    var lt = duckdb_create_logical_type(DUCKDB_TYPE_BIGINT)
+    var raw = duckdb_create_data_chunk(addr lt, 1)
+    duckdb_data_chunk_set_size(raw, (VECTOR_SIZE + 1).idx_t)
+    if ($duckdb_library_version()).startsWith("v1."):
+      check duckdb_data_chunk_get_size(raw) == (VECTOR_SIZE + 1).idx_t
+    else:
+      check duckdb_data_chunk_get_size(raw) == 0
+    duckdb_destroy_data_chunk(addr raw)
+    duckdb_destroy_logical_type(addr lt)

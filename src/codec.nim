@@ -70,6 +70,21 @@ proc requireInitialized*(dt: DateTime, context: string) {.inline.} =
 proc utcDateTime(seconds: int64, nanosecond: NanosecondRange): DateTime {.inline.} =
   ## Decodes `seconds` since the epoch plus `nanosecond` into a UTC `DateTime`,
   ## computing the civil fields directly instead of through `inZone`.
+  ##
+  ## On 32-bit targets raises `ValueError` beyond about year ±5,475,000:
+  ## std/times computes dates with `era * 146097` (era = year div 400) in
+  ## `int`, so the first `toTime`, `==` or `$` on such a `DateTime` would end
+  ## in an uncatchable OverflowDefect. DuckDB reaches it with ±infinity of
+  ## DATE and TIMESTAMP_MS, +infinity of TIMESTAMP_S, and the far end of
+  ## DATE's range. 64-bit targets decode every DuckDB value.
+  const SecondsPerDay = 86_400'i64
+  let epochDay = floorDiv(seconds, SecondsPerDay)
+  when sizeof(int) == 4:
+    const maxEpochDay = 2_000_000_000'i64 # std/times overflows past ~2.147e9
+    if epochDay > maxEpochDay or epochDay < -maxEpochDay:
+      raise newException(ValueError, "date is not representable as a " &
+        "DateTime with a 32-bit int (DuckDB ±infinity, or beyond about " &
+        "year ±5,475,000)")
   when compiles((block:
       privateAccess(DateTime)
       var probe: DateTime
@@ -85,8 +100,6 @@ proc utcDateTime(seconds: int64, nanosecond: NanosecondRange): DateTime {.inline
       probe.isDst = false
       probe.timezone = utc()
       probe.utcOffset = 0)):
-    const SecondsPerDay = 86_400'i64
-    let epochDay = floorDiv(seconds, SecondsPerDay)
     let sod = seconds - epochDay * SecondsPerDay
     let hour = int(sod div 3600)
     let minute = int((sod - hour.int64 * 3600) div 60)
@@ -159,6 +172,8 @@ proc toDatetime*(val: DateTime): duckdb_date {.inline.} =
 
 proc fromDatetime*(val: int32): DateTime {.inline.} =
   ## Decodes `val` days since the Unix epoch into a `DateTime` at midnight UTC.
+  ## On 32-bit targets ±infinity raises `ValueError`: std/times cannot
+  ## represent it with a 32-bit `int`.
   utcDateTime(val.int64 * 86_400, 0)
 
 proc fromDatetime*(val: duckdb_date): DateTime {.inline.} =
@@ -190,14 +205,23 @@ proc fromTime*(val: duckdb_time): Time {.inline.} =
 
 proc toInterval*(val: TimeInterval): duckdb_interval {.inline.} =
   ## Encodes a `TimeInterval` as DuckDB's `duckdb_interval`
-  ## (months/days/micros normalized like DuckDB's `INTERVAL`).
+  ## (months/days/micros normalized like DuckDB's `INTERVAL`). Every field
+  ## counts: years fold into months, weeks into days, and hours down to
+  ## nanoseconds into micros. DuckDB intervals have microsecond resolution,
+  ## so nanoseconds are truncated toward zero.
+  # TimeInterval fields are `int`, which is 32-bit on 32-bit targets, and
+  # convert returns its argument's type: widen to int64 before scaling, or an
+  # interval of one hour (3.6e9 µs) already overflows there.
   let micros =
-    convert(Hours, Microseconds, val.hours) +
-    convert(Minutes, Microseconds, val.minutes) +
-    convert(Seconds, Microseconds, val.seconds) + val.microseconds
+    convert(Hours, Microseconds, val.hours.int64) +
+    convert(Minutes, Microseconds, val.minutes.int64) +
+    convert(Seconds, Microseconds, val.seconds.int64) +
+    convert(Milliseconds, Microseconds, val.milliseconds.int64) +
+    val.microseconds.int64 +
+    val.nanoseconds.int64 div 1_000
   duckdb_interval(
     months: val.months.int32 + int32(val.years * 12),
-    days: val.days.int32,
+    days: val.days.int32 + int32(val.weeks * 7),
     micros: micros,
   )
 
@@ -211,14 +235,16 @@ proc fromInterval*(val: duckdb_interval): TimeInterval {.inline.} =
     mins = (val.micros mod 3_600_000_000) div 60_000_000
     secs = (val.micros mod 60_000_000) div 1_000_000
     micros = val.micros mod 1_000_000
+  # initTimeInterval takes `int`: explicit conversions keep this compiling
+  # where `int` is 32-bit (hours raises RangeDefect beyond ~245,000 years).
   initTimeInterval(
-    years = years,
-    months = months,
-    days = val.days,
-    hours = hours,
-    minutes = mins,
-    seconds = secs,
-    microseconds = micros,
+    years = years.int,
+    months = months.int,
+    days = val.days.int,
+    hours = hours.int,
+    minutes = mins.int,
+    seconds = secs.int,
+    microseconds = micros.int,
   )
 
 # ---------------------------------------------------------------------------
@@ -240,7 +266,8 @@ proc fromDuckTimestampS*(raw: int64): DateTime {.inline.} =
   ## DuckDB's negative infinity sentinel (``-high(int64)``) and values within
   ## a day of ``low(int64)`` cannot round-trip through `std/times` without an
   ## overflow in `inZone`; they decode to an uninitialized `DateTime`, which
-  ## the formatter renders as ``-infinity``.
+  ## the formatter renders as ``-infinity``. On 32-bit targets +infinity
+  ## raises `ValueError`: std/times cannot represent it with a 32-bit `int`.
   const maxEpochDay = high(int64) div 86_400
   let epochDay = floorDiv(raw, 86_400)
   if epochDay < -maxEpochDay or epochDay > maxEpochDay:
@@ -249,6 +276,8 @@ proc fromDuckTimestampS*(raw: int64): DateTime {.inline.} =
 
 proc fromDuckTimestampMs*(raw: int64): DateTime {.inline.} =
   ## Decodes a COUNT-based DuckDB `TIMESTAMP_MS` (milliseconds since epoch).
+  ## On 32-bit targets ±infinity raises `ValueError`: std/times cannot
+  ## represent it with a 32-bit `int`.
   let s = floorDiv(raw, 1_000)
   let ms = floorMod(raw, 1_000)
   utcDateTime(s, NanosecondRange(ms.int * 1_000_000))

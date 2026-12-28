@@ -292,6 +292,20 @@ generate:
 fetch-lib:
     nimble fetchLib
 
+# Cross-build libduckdb for a target in tools/cross/targets.txt and vendor it
+# into src/include/<target>/. Needs zig, cmake, ninja, git and llvm-strip.
+# Example: `just build-duckdb 2.0.1 linux-armv7`.
+build-duckdb version target extensions="core_functions;parquet;json;icu;tpch":
+    tools/cross/build_duckdb.sh "{{version}}" "{{target}}" "{{extensions}}"
+
+# Cross-compile the tests for a target and run them on a board over ssh,
+# one at a time. Needs `just build-duckdb <version> <target>` first.
+# Example: `just cross-test linux-armv7 user@192.168.0.100`, or with specific
+# tests: `just cross-test linux-armv7 user@board tests/test_query.nim`.
+# Knobs (environment): MODE=release|debug, MM, JOBS, REMOTE_DIR, TEST_TIMEOUT.
+cross-test target host *tests:
+    tools/cross/cross_test.sh "{{target}}" "{{host}}" {{tests}}
+
 # Build the cookbook with nimibook; every snippet is executed and its output
 # embedded in the book. Fails if any snippet breaks. Requires nimibook
 # (`nimble install -y nimibook`) and libpcre on Linux (Ubuntu: libpcre3).

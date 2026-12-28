@@ -1,0 +1,19 @@
+# Cross-compilation targets. One target per line, whitespace-separated:
+#
+#   name          Directory under src/include/ and the name passed to the
+#                 cross recipes (`just build-duckdb 1.5.4 linux-armv7`).
+#   nim_os        Nim --os value.
+#   nim_cpu       Nim --cpu value.
+#   zig_target    zig -target triple; the .N suffix is the minimum glibc the
+#                 binaries are linked against (older glibc = more distros).
+#   zig_mcpu      zig -mcpu value. Prefer `baseline` so a target runs on every
+#                 board of that architecture; tune per board only on purpose.
+#   cmake_cpu     CMAKE_SYSTEM_PROCESSOR for the DuckDB build.
+#
+# linux-armv7: 32-bit ARM hard-float (Debian/Raspberry Pi OS "armhf" on ARMv7).
+#   zig's baseline here is ARMv7-A + Thumb-2 + VFPv3 + NEON, no hardware
+#   divide, so it runs on Cortex-A7 (Raspberry Pi 2) and Cortex-A8
+#   (BeagleBone Black) alike. glibc 2.31 covers Debian 11 (bullseye) and newer.
+#
+# name        nim_os  nim_cpu  zig_target                 zig_mcpu  cmake_cpu
+linux-armv7   linux   arm      arm-linux-gnueabihf.2.31   baseline  armv7l

@@ -1,6 +1,6 @@
 import std/[json, times, sequtils, options]
 import unittest2
-import decimal
+import ../src/compatibility/decimal_compat  # DecimalType on every target
 import uuid4
 import ../src/nimdrake
 import nimdrake/dsl/queries
@@ -81,18 +81,17 @@ suite "NimDrake DSL — type round-trips":
     for chunk in res.chunks:
       check chunk.bindAs(0, DuckType.Date).toSeq == @[d]
 
-  when defined(i386) or defined(amd64):
-    test "decimal":
-      let con = freshCon()
-      let amount = newDecimal("123.45")
-      discard query(con):
-        insert tb_decimal(amount = ?amount)
-      let res = query(con):
-        select tb_decimal(amount)
-      for chunk in res.chunks:
-        let v = chunk.bindAs(0, DuckType.Decimal)
-        check v.len == 1
-        check $v[0] == "123.45"
+  test "decimal":
+    let con = freshCon()
+    let amount = newDecimal("123.45")
+    discard query(con):
+      insert tb_decimal(amount = ?amount)
+    let res = query(con):
+      select tb_decimal(amount)
+    for chunk in res.chunks:
+      let v = chunk.bindAs(0, DuckType.Decimal)
+      check v.len == 1
+      check $v[0] == "123.45"
 
   test "uuid":
     let con = freshCon()

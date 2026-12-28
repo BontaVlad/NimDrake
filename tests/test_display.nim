@@ -2,6 +2,16 @@ import unittest2
 import std/strutils
 import ../src/[database, query, qresult, types, nested, display]
 
+# DuckDB infinity for these types is beyond what std/times can represent with
+# a 32-bit `int`; decoding them raises ValueError there (see codec.nim).
+# -infinity of TIMESTAMP_S decodes to an uninitialized DateTime everywhere and
+# formats fine.
+const notRepresentableOn32Bit = [
+  "'infinity'::DATE", "'-infinity'::DATE",
+  "'infinity'::TIMESTAMP_S",
+  "'infinity'::TIMESTAMP_MS", "'-infinity'::TIMESTAMP_MS",
+]
+
 suite "Temporal — $ matches DuckDB VARCHAR":
   test "all temporal kinds format like DuckDB under UTC":
     let con = newDatabase().connect()
@@ -53,12 +63,24 @@ suite "Temporal — $ matches DuckDB VARCHAR":
       "INTERVAL '1 microsecond'",
     ]
     for expr in exprs:
+      when sizeof(int) == 4:
+        if expr in notRepresentableOn32Bit: continue
       let r = con.execute(
         "SELECT " & expr & " AS v, (" & expr & ")::VARCHAR AS s")
       for chunk in r:
         let got = $chunk.vector(0).toNimValue(0)
         let want = chunk.vector(1).bindAs(DuckType.Varchar)[0]
         check got == want
+
+  test "infinity DATE / TIMESTAMP_S / TIMESTAMP_MS raise ValueError on 32-bit":
+    when sizeof(int) == 4:
+      let con = newDatabase().connect()
+      for expr in notRepresentableOn32Bit:
+        for chunk in con.execute("SELECT " & expr & " AS v"):
+          expect ValueError:
+            discard chunk.vector(0).toNimValue(0)
+    else:
+      skip()  # 64-bit targets decode them (covered by the test above)
 
   test "nested temporal scalar formatting":
     let con = newDatabase().connect()

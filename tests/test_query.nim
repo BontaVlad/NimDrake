@@ -397,6 +397,18 @@ suite "Test bind val dispatch":
       for chunk in r:
         check chunk.bindAs(0, DuckType.Interval).toSeq == @[valInterval]
 
+  test "Bind interval val: weeks, milliseconds and nanoseconds count":
+    conn.transient:
+      conn.execute("CREATE TABLE prepared_table (interval_val INTERVAL);")
+      let prepared = newStatement(conn, "INSERT INTO prepared_table VALUES (?);")
+      # 2 weeks + 1 day = 15 days; 250 ms + 1500 ns (truncated to 1 µs).
+      let valInterval = initTimeInterval(weeks = 2, days = 1,
+        milliseconds = 250, nanoseconds = 1500)
+      conn.executeMaterialized(prepared, (valInterval, ))
+      let r = conn.execute("SELECT interval_val::VARCHAR FROM prepared_table;")
+      for chunk in r:
+        check chunk.bindAs(0, DuckType.Varchar)[0] == "15 days 00:00:00.250001"
+
   test "Bind NimValue ARRAY against prepared schema":
     conn.transient:
       conn.execute("CREATE TABLE prepared_table (array_val BIGINT[3]);")
@@ -927,25 +939,24 @@ suite "Test appender dispatch":
       for chunk in r:
         check chunk.bindAs(0, DuckType.Interval).toSeq == @[valInterval]
 
-  when defined(i386) or defined(amd64):
-    test "Append decimal values with different precision and scale":
-      ignoreLeak:
-        conn.transient:
-          conn.execute("CREATE TABLE decimal_test (d1 DECIMAL(4,3), d2 DECIMAL(8,0), d3 DECIMAL(19,6));")
-          var appender = newAppender(conn, "decimal_test")
+  test "Append decimal values with different precision and scale":
+    ignoreLeak:
+      conn.transient:
+        conn.execute("CREATE TABLE decimal_test (d1 DECIMAL(4,3), d2 DECIMAL(8,0), d3 DECIMAL(19,6));")
+        var appender = newAppender(conn, "decimal_test")
 
-          appender.append("1.234")
-          appender.append(99999999)
-          appender.append("3245234.123123")
+        appender.append("1.234")
+        appender.append(99999999)
+        appender.append("3245234.123123")
 
-          appender.endRow()
-          appender.flush()
+        appender.endRow()
+        appender.flush()
 
-          let r = conn.execute("SELECT * FROM decimal_test")
-          for chunk in r:
-            check chunk.bindAs(0, DuckType.Decimal).toSeq == @[newDecimal("1.234")]
-            check chunk.bindAs(1, DuckType.Decimal).toSeq == @[newDecimal("99999999")]
-            check chunk.bindAs(2, DuckType.Decimal).toSeq == @[newDecimal("3245234.123123")]
+        let r = conn.execute("SELECT * FROM decimal_test")
+        for chunk in r:
+          check chunk.bindAs(0, DuckType.Decimal).toSeq == @[newDecimal("1.234")]
+          check chunk.bindAs(1, DuckType.Decimal).toSeq == @[newDecimal("99999999")]
+          check chunk.bindAs(2, DuckType.Decimal).toSeq == @[newDecimal("3245234.123123")]
 
   test "Append DEFAULT values":
     conn.transient:

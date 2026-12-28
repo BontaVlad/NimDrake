@@ -51,7 +51,7 @@ proc refTimes(): seq[DateTime] =
     let day = 1 + (i * 11) mod daysInMonth(year, month)
     result.add dateTime(year, Month(month), day,
       (i * 13) mod 24, (i * 17) mod 60, (i * 19) mod 60,
-      (i * 1_000_003) mod 1_000_000_000, utc())
+      int((i.int64 * 1_000_003) mod 1_000_000_000), utc()) # int64: 32-bit int overflows
 
   const specials: seq[(int, int, int, int, int, int, int)] = @[
     (1, 1, 1, 0, 0, 0, 0),

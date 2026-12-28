@@ -1,5 +1,16 @@
 import std/macros
 
+proc vectorArg*(paramType, value: NimNode): NimNode =
+  ## Converts `value`, a read from a parameter's DuckDB vector, to the Nim
+  ## parameter type where the two differ. Nim `int`/`uint` map to
+  ## BIGINT/UBIGINT (see `duckTypeDotExpr`), whose vectors yield
+  ## `int64`/`uint64`: the same types on 64-bit targets, but wider than `int`
+  ## on 32-bit ones, where this explicit, range-checked conversion keeps the
+  ## generated UDF call compiling.
+  let n = repr(paramType)
+  if n == "int" or n == "uint": newCall(ident(n), value)
+  else: value
+
 proc duckTypeDotExpr*(elemType: NimNode): NimNode =
   ## Maps a Nim type node to the matching `DuckType.X` dot-expression.
   ## Single source of truth shared by `newChunk` and `registerScalar` macros.

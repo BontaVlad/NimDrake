@@ -245,3 +245,22 @@ test "T12: Exception in finalize → OperationError":
   conn.registerAggregate("boomfin", binit, bupd, bcomb, bfin)
   expect(OperationError):
     discard conn.execute("SELECT boomfin(i) FROM range(3) t(i)")
+# ── native int args ──────────────────────────────────────────────────────────
+# Nim `int` args map to BIGINT; on 32-bit targets the generated update call
+# converts the int64 vector value explicitly.
+test "T-int: native int and Option[int] args":
+  type ISum = object
+    s: int
+  proc iinit(s: var ISum) = s.s = 0
+  proc iupd(s: var ISum, v: int) = s.s += v
+  proc iupdOpt(s: var ISum, v: Option[int]) =
+    if v.isSome: s.s += v.get
+  proc icomb(dest: var ISum, src: ISum) = dest.s += src.s
+  proc ifin(s: ISum): int64 = int64(s.s)
+  let conn = newDatabase().connect()
+  conn.registerAggregate("isum", iinit, iupd, icomb, ifin)
+  conn.registerAggregate("isumopt", iinit, iupdOpt, icomb, ifin)
+  for chunk in conn.execute(
+      "SELECT isum(i), isumopt(CASE WHEN i % 2 = 0 THEN i END) FROM range(5) t(i)"):
+    check chunk.vector(0).bindAs(DuckType.BigInt)[0] == 10
+    check chunk.vector(1).bindAs(DuckType.BigInt)[0] == 6

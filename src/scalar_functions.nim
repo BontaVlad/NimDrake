@@ -451,7 +451,7 @@ proc buildScalarFunction(nameStr: string, callable: NimNode,
         elif p.borrowed:
           valueExpr = newCall(newDotExpr(pi, ident"borrow"), iSym)
         else:
-          valueExpr = idx
+          valueExpr = vectorArg(p.unwrapped, idx)
         let someCall = newCall(
           nnkBracketExpr.newTree(bindSym"some", p.ty), valueExpr)
         let noneCall = newCall(
@@ -468,7 +468,7 @@ proc buildScalarFunction(nameStr: string, callable: NimNode,
     elif p.borrowed:
       callArgs.add(newCall(newDotExpr(pi, ident"borrow"), iSym))
     else:
-      callArgs.add(idx)
+      callArgs.add(vectorArg(p.unwrapped, idx))
   if hasVararg:
     callArgs.add(vaSym)
 

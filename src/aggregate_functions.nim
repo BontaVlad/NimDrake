@@ -438,7 +438,7 @@ proc buildAggregate(con: NimNode, name: string,
         if args[j].borrowed:
           rowCall.add(newCall(newDotExpr(v, ident"borrow"), rowIdx))
         else:
-          rowCall.add(nnkBracketExpr.newTree(v, rowIdx))
+          rowCall.add(vectorArg(args[j].ty, nnkBracketExpr.newTree(v, rowIdx)))
       loopBody.add nnkIfStmt.newTree(
         nnkElifBranch.newTree(nullCheck,
           newStmtList(nnkContinueStmt.newTree(newEmptyNode()))),
@@ -458,7 +458,7 @@ proc buildAggregate(con: NimNode, name: string,
                  if args[j].borrowed:
                    newCall(newDotExpr(v, ident"borrow"), rowIdx)
                  else:
-                   nnkBracketExpr.newTree(v, rowIdx))),
+                   vectorArg(aT, nnkBracketExpr.newTree(v, rowIdx)))),
             nnkElseExpr.newTree(
               newCall(nnkBracketExpr.newTree(bindSym"none", aT)))))
         rowCall.add(optSym)
