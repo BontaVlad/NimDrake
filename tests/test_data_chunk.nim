@@ -506,69 +506,68 @@ suite "Duck decimal formatting":
       check appended == expected
       check formatDuckDecimal(raw, scale) == expected
 
-when defined(i386) or defined(amd64):
-  import decimal
+import ../src/compatibility/decimal_compat  # DecimalType on every target
 
-  suite "DataChunk write []= — decimal":
-    test "decimal round-trip via appender":
-      let conn = newDatabase().connect()
-      conn.execute("CREATE TABLE dec_insert (d DECIMAL(6, 3))")
-      var app = newAppender(conn, "dec_insert")
-      let chunk = newDataChunk(app)
-      chunk.setSize(3)
-      var w = chunk.bindAs(0, DuckType.Decimal)
-      w[0] = newDecimal("12.345")
-      w[1] = newDecimal("-6.789")
-      w[2] = newDecimal("0.001")
-      app.append(chunk)
-      app.close()
+suite "DataChunk write []= — decimal":
+  test "decimal round-trip via appender":
+    let conn = newDatabase().connect()
+    conn.execute("CREATE TABLE dec_insert (d DECIMAL(6, 3))")
+    var app = newAppender(conn, "dec_insert")
+    let chunk = newDataChunk(app)
+    chunk.setSize(3)
+    var w = chunk.bindAs(0, DuckType.Decimal)
+    w[0] = newDecimal("12.345")
+    w[1] = newDecimal("-6.789")
+    w[2] = newDecimal("0.001")
+    app.append(chunk)
+    app.close()
 
-      let r = conn.execute("SELECT * FROM dec_insert ORDER BY d")
-      for ck in r:
-        let v = ck.bindAs(0, DuckType.Decimal)
-        check $(v[0]) == "-6.789"
-        check $(v[1]) == "0.001"
-        check $(v[2]) == "12.345"
+    let r = conn.execute("SELECT * FROM dec_insert ORDER BY d")
+    for ck in r:
+      let v = ck.bindAs(0, DuckType.Decimal)
+      check $(v[0]) == "-6.789"
+      check $(v[1]) == "0.001"
+      check $(v[2]) == "12.345"
 
-    test "decimal borrowDecimal is zero-alloc raw view":
-      let conn = newDatabase().connect()
-      conn.execute("CREATE TABLE dec_borrow (d DECIMAL(6, 3))")
-      var app = newAppender(conn, "dec_borrow")
-      let chunk = newDataChunk(app)
-      chunk.setSize(3)
-      var w = chunk.bindAs(0, DuckType.Decimal)
-      w[0] = newDecimal("12.345")
-      w[1] = newDecimal("-6.789")
-      w[2] = newDecimal("0.001")
-      let (raw0, wid, scl) = w.borrowDecimal(0)
-      let (raw1, _, _) = w.borrowDecimal(1)
-      let (raw2, _, _) = w.borrowDecimal(2)
-      check wid == 6'i8
-      check scl == 3'i8
-      check raw0 == toDuckDecimal(newDecimal("12.345"), 6'i8, 3'i8)
-      check raw1 == toDuckDecimal(newDecimal("-6.789"), 6'i8, 3'i8)
-      check raw2 == toDuckDecimal(newDecimal("0.001"), 6'i8, 3'i8)
+  test "decimal borrowDecimal is zero-alloc raw view":
+    let conn = newDatabase().connect()
+    conn.execute("CREATE TABLE dec_borrow (d DECIMAL(6, 3))")
+    var app = newAppender(conn, "dec_borrow")
+    let chunk = newDataChunk(app)
+    chunk.setSize(3)
+    var w = chunk.bindAs(0, DuckType.Decimal)
+    w[0] = newDecimal("12.345")
+    w[1] = newDecimal("-6.789")
+    w[2] = newDecimal("0.001")
+    let (raw0, wid, scl) = w.borrowDecimal(0)
+    let (raw1, _, _) = w.borrowDecimal(1)
+    let (raw2, _, _) = w.borrowDecimal(2)
+    check wid == 6'i8
+    check scl == 3'i8
+    check raw0 == toDuckDecimal(newDecimal("12.345"), 6'i8, 3'i8)
+    check raw1 == toDuckDecimal(newDecimal("-6.789"), 6'i8, 3'i8)
+    check raw2 == toDuckDecimal(newDecimal("0.001"), 6'i8, 3'i8)
 
-    test "raw decimal formatter preserves negative sub-unit values":
-      check formatDuckDecimal(toDuckDecimal(newDecimal("-0.42"), 6'i8, 2'i8), 2'i8) == "-0.42"
-      check formatDuckDecimal(toDuckDecimal(newDecimal("12"), 6'i8, 0'i8), 0'i8) == "12"
+  test "raw decimal formatter preserves negative sub-unit values":
+    check formatDuckDecimal(toDuckDecimal(newDecimal("-0.42"), 6'i8, 2'i8), 2'i8) == "-0.42"
+    check formatDuckDecimal(toDuckDecimal(newDecimal("12"), 6'i8, 0'i8), 0'i8) == "12"
 
-    test "decimal appendValues round-trip":
-      let conn = newDatabase().connect()
-      conn.execute("CREATE TABLE dec_app (d DECIMAL(6, 3))")
-      var app = newAppender(conn, "dec_app")
-      let chunk = newDataChunk(app)
-      chunk.setSize(3)
-      var w = chunk.bindAs(0, DuckType.Decimal)
-      w.appendValues(@[newDecimal("12.345"), newDecimal("-6.789"), newDecimal("0.001")])
-      app.append(chunk)
-      app.close()
-      let r = conn.execute("SELECT * FROM dec_app ORDER BY d")
-      for ck in r:
-        let v = ck.bindAs(0, DuckType.Decimal)
-        check $(v[0]) == "-6.789"
-        check $(v[1]) == "0.001"
-        check $(v[2]) == "12.345"
+  test "decimal appendValues round-trip":
+    let conn = newDatabase().connect()
+    conn.execute("CREATE TABLE dec_app (d DECIMAL(6, 3))")
+    var app = newAppender(conn, "dec_app")
+    let chunk = newDataChunk(app)
+    chunk.setSize(3)
+    var w = chunk.bindAs(0, DuckType.Decimal)
+    w.appendValues(@[newDecimal("12.345"), newDecimal("-6.789"), newDecimal("0.001")])
+    app.append(chunk)
+    app.close()
+    let r = conn.execute("SELECT * FROM dec_app ORDER BY d")
+    for ck in r:
+      let v = ck.bindAs(0, DuckType.Decimal)
+      check $(v[0]) == "-6.789"
+      check $(v[1]) == "0.001"
+      check $(v[2]) == "12.345"
 
 # ---------------------------------------------------------------------------
 # setSize edges
