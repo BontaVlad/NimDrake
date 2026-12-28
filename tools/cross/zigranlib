@@ -1,0 +1,4 @@
+#!/bin/sh
+# Single-executable shim for `zig ranlib`: CMake and Nim take one path per tool,
+# so the target flags are passed by the caller, not hidden in here.
+exec zig ranlib "$@"

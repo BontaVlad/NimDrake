@@ -38,6 +38,9 @@ src/include/duckdb.h
 src/include/libduckdb.lib
 src/include/duckdb_static.lib
 src/include/duckdb.version
+# Cross-built DuckDB per target (`just build-duckdb <version> <target>`)
+src/include/*/
+.duckdb-build/
 nimble.develop
 nimble.paths
 nimbledeps
