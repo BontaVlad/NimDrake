@@ -80,7 +80,7 @@ south: 80.0
 |---|---|
 | Nim | 2.2.6 or newer |
 | DuckDB | 1.5.4 (default) and 2.0.1 |
-| Linux | amd64, arm64 |
+| Linux | amd64, arm64; 32-bit ARM by [cross-compiling](#cross-compiling) |
 | macOS | Intel and Apple Silicon |
 | Windows | amd64, arm64 |
 
@@ -158,6 +158,37 @@ See the [Arrow recipe](https://bontavlad.github.io/NimDrake/cookbook/datatypes/a
 
 Adds `registerTensor`, which exposes a tensor as a view. See the
 [tensors recipe](https://bontavlad.github.io/NimDrake/cookbook/advanced/tensors.html).
+
+### Cross-compiling
+
+DuckDB publishes no library for some platforms, such as 32-bit ARM boards
+(Raspberry Pi 2, BeagleBone Black). From a clone of this repository, NimDrake
+builds DuckDB and your program for them on a Linux machine, with
+[zig](https://ziglang.org/) as the C and C++ compiler. The targets are in
+`tools/cross/targets.txt`; `linux-armv7` is 32-bit ARM with hardware floating
+point (Debian `armhf`) and glibc 2.31 or newer. It needs zig, cmake, ninja and
+`llvm-strip`.
+
+```bash
+just build-duckdb 2.0.1 linux-armv7                  # once per DuckDB version
+nim c -d:nimdrakeTarget=linux-armv7 -d:release app.nim
+```
+
+Copy `app` and `src/include/linux-armv7/libduckdb.so` to the board, into the
+same directory: the program looks for the library beside itself. The
+extensions core_functions, parquet, json, icu and tpch are built in, since none
+can be downloaded for these platforms.
+
+Where Nim's `int` is 32 bits:
+
+- Read BIGINT values as `int64`. Reading one into an `int`, or passing it to a
+  function parameter declared `int`, raises `RangeDefect` when it does not fit.
+- `infinity` of `DATE`, `TIMESTAMP_S` and `TIMESTAMP_MS` (and `-infinity` of
+  `DATE` and `TIMESTAMP_MS`) raise `ValueError`, because `std/times` cannot
+  represent them.
+- `DecimalType` works, from a patched copy of the `decimal` package in
+  `src/compatibility/vendor/decimal`. Import it through NimDrake, not with
+  `import decimal`.
 
 ## Usage
 
@@ -392,6 +423,8 @@ Other useful commands:
 | `just checkdocs` | Check that every exported symbol is documented |
 | `just docker-test` | Run the tests in a clean Ubuntu container |
 | `just generate` | Regenerate the C bindings (needs `nimble install futhark`) |
+| `just build-duckdb 2.0.1 linux-armv7` | Cross-build DuckDB for a [target](#cross-compiling) |
+| `just cross-test linux-armv7 user@board` | Run the tests on a board over SSH, one at a time |
 
 Debug tests run with AddressSanitizer where the platform supports it. The cookbook
 needs PCRE1 on Linux (`libpcre3` on Ubuntu 24.04). The `justfile` documents more

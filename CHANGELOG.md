@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Cross-compilation for platforms DuckDB publishes no library for, starting
+  with 32-bit ARM (`linux-armv7`): `just build-duckdb` builds DuckDB with zig,
+  `-d:nimdrakeTarget` builds a program for the target, and `just cross-test`
+  runs the test suite on a board over SSH.
+- `DecimalType` on 32-bit platforms, from a vendored copy of the `decimal`
+  package patched for mpdecimal's 32-bit configuration.
+
+### Fixed
+
+- `DataChunk.setSize` raises `ValueError` beyond `VECTOR_SIZE`. DuckDB does not
+  report it (1.x stores the size, 2.x keeps the old one), so
+  `newDataChunk(name, seq)` with more values wrote past its buffer.
+- Binding, appending and writing `TimeInterval` values dropped their weeks,
+  milliseconds and nanoseconds.
+- On 32-bit platforms: intervals of an hour or more overflowed, decoding
+  intervals and `int`/`uint` parameters of scalar, aggregate and table
+  functions did not compile, and DuckDB's ±infinity dates ended in an
+  `OverflowDefect`.
+
 ## [0.1.0] - 2026-12-24
 
 ### Added
