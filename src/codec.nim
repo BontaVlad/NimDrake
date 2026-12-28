@@ -205,17 +205,23 @@ proc fromTime*(val: duckdb_time): Time {.inline.} =
 
 proc toInterval*(val: TimeInterval): duckdb_interval {.inline.} =
   ## Encodes a `TimeInterval` as DuckDB's `duckdb_interval`
-  ## (months/days/micros normalized like DuckDB's `INTERVAL`).
+  ## (months/days/micros normalized like DuckDB's `INTERVAL`). Every field
+  ## counts: years fold into months, weeks into days, and hours down to
+  ## nanoseconds into micros. DuckDB intervals have microsecond resolution,
+  ## so nanoseconds are truncated toward zero.
   # TimeInterval fields are `int`, which is 32-bit on 32-bit targets, and
   # convert returns its argument's type: widen to int64 before scaling, or an
   # interval of one hour (3.6e9 µs) already overflows there.
   let micros =
     convert(Hours, Microseconds, val.hours.int64) +
     convert(Minutes, Microseconds, val.minutes.int64) +
-    convert(Seconds, Microseconds, val.seconds.int64) + val.microseconds.int64
+    convert(Seconds, Microseconds, val.seconds.int64) +
+    convert(Milliseconds, Microseconds, val.milliseconds.int64) +
+    val.microseconds.int64 +
+    val.nanoseconds.int64 div 1_000
   duckdb_interval(
     months: val.months.int32 + int32(val.years * 12),
-    days: val.days.int32,
+    days: val.days.int32 + int32(val.weeks * 7),
     micros: micros,
   )
 

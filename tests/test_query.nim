@@ -397,6 +397,18 @@ suite "Test bind val dispatch":
       for chunk in r:
         check chunk.bindAs(0, DuckType.Interval).toSeq == @[valInterval]
 
+  test "Bind interval val: weeks, milliseconds and nanoseconds count":
+    conn.transient:
+      conn.execute("CREATE TABLE prepared_table (interval_val INTERVAL);")
+      let prepared = newStatement(conn, "INSERT INTO prepared_table VALUES (?);")
+      # 2 weeks + 1 day = 15 days; 250 ms + 1500 ns (truncated to 1 µs).
+      let valInterval = initTimeInterval(weeks = 2, days = 1,
+        milliseconds = 250, nanoseconds = 1500)
+      conn.executeMaterialized(prepared, (valInterval, ))
+      let r = conn.execute("SELECT interval_val::VARCHAR FROM prepared_table;")
+      for chunk in r:
+        check chunk.bindAs(0, DuckType.Varchar)[0] == "15 days 00:00:00.250001"
+
   test "Bind NimValue ARRAY against prepared schema":
     conn.transient:
       conn.execute("CREATE TABLE prepared_table (array_val BIGINT[3]);")
