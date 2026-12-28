@@ -1,8 +1,8 @@
 import unittest2
-import std/[times]
+import std/[strutils, times]
 import nint128
 import uuid4
-import ../src/[database, query, qresult, types, codec]
+import ../src/[database, query, qresult, types, codec, ffi]
 
 suite "DataChunk read-only API":
   test "chunk vector access + bindAs":
@@ -1118,10 +1118,36 @@ suite "Empty / boundary cases":
     w[0] = ""
     check w[0] == ""
 
-  test "Very large DataChunk setSize (100k rows)":
+  test "DataChunk setSize is bounded by VECTOR_SIZE":
+    # A chunk holds one DuckDB vector. Beyond VECTOR_SIZE DuckDB silently
+    # keeps the old size (and later writes would overflow its buffer), so
+    # setSize must refuse instead.
     let cols = @[newColumn("i", newLogicalType(DuckType.BigInt))]
     var c = newDataChunk(cols)
-    c.setSize(100_000)
-    check c.len == 100_000
+    c.setSize(VECTOR_SIZE)
+    check c.len == VECTOR_SIZE
     let w = c.bindAs(0, DuckType.BigInt)
-    check w.len == 100_000
+    check w.len == VECTOR_SIZE
+    expect ValueError:
+      c.setSize(VECTOR_SIZE + 1)
+    expect ValueError:
+      c.setSize(-1)
+    check c.len == VECTOR_SIZE
+    expect ValueError:
+      discard newDataChunk("i", newSeq[int64](VECTOR_SIZE + 1))
+
+  test "raw set_size past capacity is survivable (why setSize checks it)":
+    # Bypasses setSize's check on purpose. DuckDB 2.x raises an
+    # InternalException, which captures a stack trace, swallows it in the C
+    # API and keeps the old size; cross builds once segfaulted in that capture
+    # (see tools/cross/backtrace_shim.c). DuckDB 1.x does not check and stores
+    # the size, which later writes would overflow.
+    var lt = duckdb_create_logical_type(DUCKDB_TYPE_BIGINT)
+    var raw = duckdb_create_data_chunk(addr lt, 1)
+    duckdb_data_chunk_set_size(raw, (VECTOR_SIZE + 1).idx_t)
+    if ($duckdb_library_version()).startsWith("v1."):
+      check duckdb_data_chunk_get_size(raw) == (VECTOR_SIZE + 1).idx_t
+    else:
+      check duckdb_data_chunk_get_size(raw) == 0
+    duckdb_destroy_data_chunk(addr raw)
+    duckdb_destroy_logical_type(addr lt)

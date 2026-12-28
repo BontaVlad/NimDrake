@@ -374,6 +374,15 @@ proc len*(c: DataChunk): int {.inline.} =
 
 proc setSize*(c: DataChunk, n: int) {.inline.} =
   ## Truncates or declares the chunk to hold `n` rows (used when writing).
+  ## Raises `ValueError` unless `0 <= n <= VECTOR_SIZE`: a chunk holds at most
+  ## one DuckDB vector, so split larger data across chunks.
+  # DuckDB does not report a size beyond the vector capacity: 1.x stores it,
+  # 2.x swallows the exception in the C API and keeps the old size. Either
+  # way, writing `n` rows would then overflow the buffer. (In ARM builds
+  # without tools/cross/backtrace_shim.c, 2.x even segfaults here.)
+  if n < 0 or n > VECTOR_SIZE:
+    raise newException(ValueError, "DataChunk.setSize(" & $n &
+      "): a chunk holds 0.." & $VECTOR_SIZE & " rows (VECTOR_SIZE)")
   duckdb_data_chunk_set_size(c.handle, n.idx_t)
   c.size = n
 
