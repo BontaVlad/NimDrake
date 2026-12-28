@@ -366,7 +366,10 @@ macro registerTableFunction*(con: typed, iterSym: typed,
     of "uint8", "byte": newCall(bindSym"duckdb_get_uint8", val)
     of "uint16": newCall(bindSym"duckdb_get_uint16", val)
     of "uint32": newCall(bindSym"duckdb_get_uint32", val)
-    of "uint64", "uint": newCall(bindSym"duckdb_get_uint64", val)
+    of "uint64": newCall(bindSym"duckdb_get_uint64", val)
+    # `uint` is 32-bit on 32-bit targets: convert explicitly, like `int` above.
+    of "uint": nnkCall.newTree(ident"uint",
+      newCall(bindSym"duckdb_get_uint64", val))
     of "float32": nnkCast.newTree(ident"float32",
       newCall(bindSym"duckdb_get_float", val))
     of "float64", "float": nnkCast.newTree(ident"float64",

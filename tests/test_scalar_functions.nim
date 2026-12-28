@@ -328,3 +328,19 @@ test "T21: unsupported Option signatures rejected":
   check not compiles(duck.registerScalar(badOptionParam))
   check not compiles(duck.registerScalar(nestedOptionRet))
   check not compiles(duck.registerScalar(badOptionRet))
+
+# Nim `int`/`uint` parameters map to BIGINT/UBIGINT. On 32-bit targets `int`
+# is narrower than the vector's int64, so the generated call converts.
+proc nativeIntAdd(a: int, b: uint): int = a + int(b)
+proc nativeOptInt(x: Option[int]): int = (if x.isSome: x.get else: -1)
+
+test "T22: native int / uint / Option[int] params":
+  let duck = newDatabase().connect()
+  duck.registerScalar(nativeIntAdd)
+  duck.registerScalar(nativeOptInt)
+  for chunk in duck.execute(
+      "SELECT nativeIntAdd(40::BIGINT, 2::UBIGINT), " &
+      "nativeOptInt(7::BIGINT), nativeOptInt(NULL::BIGINT)"):
+    check chunk.vector(0).bindAs(DuckType.BigInt)[0] == 42
+    check chunk.vector(1).bindAs(DuckType.BigInt)[0] == 7
+    check chunk.vector(2).bindAs(DuckType.BigInt)[0] == -1

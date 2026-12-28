@@ -222,7 +222,7 @@ suite "QResult zero-copy API":
   test "materialized iteration via execute":
     let duck = newDatabase().connect()
     var r = duck.execute("SELECT seq FROM generate_series(1, 5) AS t(seq)")
-    var sum = 0
+    var sum = 0'i64
     for chunk in r:
       let v = chunk.bindAs(0, DuckType.BigInt)
       for i in 0 ..< v.len:
@@ -403,7 +403,7 @@ suite "QResult zero-copy API":
     var stmt = duck.newStatement("SELECT seq FROM generate_series(1, 5) AS t(seq)")
     var r = duck.executeStreaming(stmt)
     static: doAssert typeof(r) is QResult[Streaming]
-    var sum = 0
+    var sum = 0'i64
     for chunk in r:
       let v = chunk.bindAs(0, DuckType.BigInt)
       for i in 0 ..< v.len:
