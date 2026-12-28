@@ -12,6 +12,40 @@ switch("path", thisDir() / "src")
 # --threads:on; make it explicit so the requirement is visible.
 switch("threads", "on")
 
+# --- Cross-compilation target (-d:nimdrakeTarget=<name>) ---
+# `nim c -d:nimdrakeTarget=linux-armv7 file.nim` builds for a target listed in
+# tools/cross/targets.txt: it sets --os/--cpu, uses zig (tools/cross/zigcc) as
+# C compiler and linker with the target's -target/-mcpu, and links the DuckDB
+# library vendored under src/include/<target>/ by
+# `just build-duckdb <version> <target>`. src/ffi.nim reads the same define
+# and adds the -L/-l/rpath flags, so an installed package links the same way;
+# config.nims and tools/cross are not installed, though, so there the
+# --os/--cpu/compiler flags have to come from the user's own build.
+#
+# -d:duckdbLibDir=<dir> links the libduckdb in <dir> instead (also in ffi.nim).
+const nimdrakeTarget {.strdefine.} = ""
+const duckdbLibDir {.strdefine.} = ""
+
+var crossCPU = ""
+if nimdrakeTarget.len > 0:
+  for line in readFile(thisDir() / "tools" / "cross" / "targets.txt").splitLines:
+    let col = line.splitWhitespace
+    if col.len >= 6 and col[0] == nimdrakeTarget:
+      crossCPU = col[2]
+      switch("os", col[1])
+      switch("cpu", col[2])
+      switch("cc", "clang")
+      let zigcc = thisDir() / "tools" / "cross" / "zigcc"
+      switch("clang.exe", zigcc)
+      switch("clang.linkerexe", zigcc)
+      let targetFlags = "-target " & col[3] & " -mcpu=" & col[4]
+      switch("passC", targetFlags)
+      switch("passL", targetFlags)
+  if crossCPU.len == 0:
+    echo "Fatal: unknown -d:nimdrakeTarget=", nimdrakeTarget,
+      " (targets are listed in tools/cross/targets.txt)"
+    quit(1)
+
 # --- DuckDB link resolution (safe for LSP) ---
 # nimsuggest evaluates config.nims on every keystroke; guard shell calls so
 # the language server doesn't hang on `gorge("pkg-config ...")`.
@@ -32,7 +66,22 @@ when not defined(nimsuggest) and not defined(useFuthark):
     elif defined(windows): result = duckdbIncDir / "duckdb.dll"
     else:                  result = duckdbIncDir / "libduckdb.so"
 
-  if fileExists(duckdbLocalLib()):
+  if nimdrakeTarget.len > 0 or duckdbLibDir.len > 0:
+    # Tier 0: explicit library location (cross target or -d:duckdbLibDir).
+    # ffi.nim adds the link flags; only check the library is there, so a
+    # missing build fails with a hint instead of a linker error. Never probe
+    # the host: its ldconfig/pkg-config describe the wrong machine.
+    let libDir =
+      if duckdbLibDir.len > 0: duckdbLibDir
+      else: duckdbIncDir / nimdrakeTarget
+    if not (fileExists(libDir / "libduckdb.so") or
+            fileExists(libDir / "libduckdb.dylib") or
+            fileExists(libDir / "duckdb.dll")):
+      echo "Fatal: no libduckdb in ", libDir
+      if duckdbLibDir.len == 0:
+        echo "  build it with `just build-duckdb <version> ", nimdrakeTarget, "`"
+      quit(1)
+  elif fileExists(duckdbLocalLib()):
     # Tier 1: vendored lib under src/include/.
     # -L finds it at link time; -Wl,-rpath,<abs dir> lets the runtime loader
     # find it without LD_LIBRARY_PATH or /etc/ld.so.conf.d edits.
@@ -95,7 +144,10 @@ when defined(useSanitizers):
   switch("debuginfo", "on")
 
 # --- Cross-compilation / Int128 support ---
-var targetCPU = hostCPU
+# hostCPU already reflects --cpu, in both the --cpu:x and --cpu=x forms;
+# -d:nimdrakeTarget switches the CPU from this script, so take that one from
+# the target table. buildCPU is the machine running the compiler.
+let targetCPU = if crossCPU.len > 0: crossCPU else: hostCPU
 var isInt128Supported = true
 var isStaticBuild = false
 
@@ -103,17 +155,16 @@ for param in commandLineParams():
   if param == "--passL:-static":
     isStaticBuild = true
 
-  if param.startsWith("--cpu:"):
-    targetCPU = param[6..^1]
-    echo "Cross-compiling for CPU: ", targetCPU
-    case targetCPU
-    of "amd64", "x86_64", "powerpc64", "powerpc64el":
-      isInt128Supported = true
-    of "i386", "arm", "arm64", "aarch64", "riscv64":
-      isInt128Supported = false
-    else:
-      echo "Warning: Unknown target CPU. Assuming no Int128 support."
-      isInt128Supported = false
+if targetCPU != buildCPU:
+  echo "Cross-compiling for CPU: ", targetCPU
+  case targetCPU
+  of "amd64", "x86_64", "powerpc64", "powerpc64el":
+    isInt128Supported = true
+  of "i386", "arm", "arm64", "aarch64", "riscv64":
+    isInt128Supported = false
+  else:
+    echo "Warning: Unknown target CPU. Assuming no Int128 support."
+    isInt128Supported = false
 
 # echo "Target CPU: ", targetCPU
 # echo "Int128 support: ", isInt128Supported
@@ -161,16 +212,7 @@ when withDir(thisDir(), system.fileExists("nimble.paths")):
   include "nimble.paths"
 # end Nimble config
 
-# Cross-compilation example:
-#   nim c --cpu:arm64 --os:linux --cc:gcc \
-#       --gcc.exe="aarch64-linux-gnu-gcc" \
-#       --gcc.linkerexe="aarch64-linux-gnu-g++" \
-#       --passC:"-mcpu=cortex-a53" \
-#       --passL:"-mcpu=cortex-a53" \
-#       --passL:"-static" \
-#       --passL:"-L$(pwd)" \
-#       --passL:"-l:src/include/arm64/libduckdb_bundle.a" \
-#       --passL:"-lstdc++" \
-#       --passL:"-lm" \
-#       --passL:"-ldl" \
-#       src/nimdrake
+# Cross-compilation (see "Cross-compilation target" above):
+#   just build-duckdb 2.0.1 linux-armv7          # once per DuckDB version
+#   nim c -d:nimdrakeTarget=linux-armv7 app.nim  # binary + rpath $ORIGIN
+#   just cross-test linux-armv7 user@board       # run the suite on a board

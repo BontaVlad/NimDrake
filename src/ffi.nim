@@ -41,20 +41,32 @@ else:
 
   include "generated.nim"
 
-  # config.nims is not installed with the package, so provide package-relative
-  # linker and runtime paths from the FFI module itself.
+  # config.nims is not installed with the package, so the FFI module itself
+  # adds the linker and runtime paths. The library directory is, in order:
+  # - -d:duckdbLibDir=<dir>, an explicit location;
+  # - include/<name>/ for -d:nimdrakeTarget=<name>, a cross target from
+  #   tools/cross/targets.txt (`just build-duckdb`);
+  # - include/, where `nimble fetchLib` vendors the library.
+  # Cross builds get only rpath $ORIGIN: host paths mean nothing on the target,
+  # so the binary finds a libduckdb deployed next to it. Windows has no rpath;
+  # users put the DLL's directory on PATH (see README).
+  const
+    nimdrakeTarget {.strdefine.} = ""
+    duckdbLibDir {.strdefine.} =
+      when nimdrakeTarget.len > 0:
+        currentSourcePath.parentDir / "include" / nimdrakeTarget
+      else:
+        currentSourcePath.parentDir / "include"
+
   when not defined(nimsuggest):
-    const duckdbLibDir = currentSourcePath.parentDir / "include"
+    {.passL: "-L" & duckdbLibDir.}
     when defined(windows):
-      # The vendored import library lives in include/; a system install (e.g.
-      # MSYS2) lives in the MinGW prefix. Windows has no rpath for the DLL, so
-      # users put its directory on PATH (see README).
-      {.passL: "-L" & duckdbLibDir.}
+      # A system install (e.g. MSYS2) lives in the MinGW prefix.
       {.passL: "-L" & getEnv("MINGW_PREFIX_WIN", "C:/msys64/mingw64") / "lib".}
-    else:
-      {.passL: "-L" & duckdbLibDir.}
     {.passL: "-lduckdb".}
-    when defined(linux):
+    when nimdrakeTarget.len > 0:
+      {.passL: "-Wl,-rpath,\\$ORIGIN".}
+    elif defined(linux):
       {.passL: "-Wl,-rpath,\\$ORIGIN/include".}
       {.passL: "-Wl,-rpath,\\$ORIGIN/src/include".}
       {.passL: "-Wl,-rpath," & duckdbLibDir.}
