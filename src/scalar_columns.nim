@@ -7,12 +7,14 @@
 ## `registerScalar`: one try block per chunk and validity-mask work done in
 ## whole `uint64` words.
 ##
+##   ```nim
 ##   proc triple(a: Vector[DuckType.BigInt],
 ##               result: var Vector[DuckType.BigInt]) =
 ##     for i in 0 ..< result.len:
 ##       result[i] = a[i] * 3
 ##   conn.registerScalarColumns("triple", triple)
 ##   conn.execute("SELECT triple(x) FROM t")
+##   ```
 ##
 ## Fixed-width inputs/outputs can be accessed through `rawData`, an
 ## `openArray` over the raw buffer for the C compiler to vectorise, e.g.
@@ -33,7 +35,7 @@
 ## at the caller). With `--panics:off` (the default) a `Defect` such as
 ## `IndexDefect` is reported as `<DefectName>: <msg>`.
 import std/macros
-import /[ffi, database, types, qresult, exceptions, scalar_functions]
+import /[ffi, types, qresult, exceptions, scalar_functions]
 
 proc propagateNulls(
     outVec: duckdb_vector,
@@ -77,7 +79,7 @@ proc unwrapVectorKt(n: NimNode, label: string): NimNode =
       " must be a Vector[kt]; got " & repr(n), n)
   let ktNode = n[1]
   if ktNode.kind in nnkIntLit .. nnkUInt64Lit: # an already evaluated enum value
-    return newCall(bindSym"DuckType", newLit(ktNode.intVal.int))
+    return ktNode
   if ktNode.kind notin {nnkSym, nnkDotExpr, nnkIdent}:
     error("registerScalarColumns: " & label &
       " Vector kt must be a DuckType field; got " & repr(ktNode), n)

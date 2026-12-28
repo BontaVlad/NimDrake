@@ -1,5 +1,5 @@
 import ../src/[database, query, qresult, table_scan, types, ffi]
-import std/[strutils, math]
+import std/strutils
 import unittest2
 
 test "register QResult[Materialized] and query via SQL":

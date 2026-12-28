@@ -66,7 +66,10 @@ proc `=destroy`(arr: ArrowArray) {.raises: [].} =
 
 proc `=destroy`(schema: ArrowSchema) {.raises: [].} =
   if not isNil(schema.release):
-    schema.release(schema.addr)
+    try:
+      schema.release(schema.addr)
+    except Exception:
+      discard
 
 proc newArrowOptions*(res: ptr duckdb_result): ArrowOptions =
   ## Arrow export options for a DuckDB result handle; owned, freed on

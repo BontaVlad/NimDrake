@@ -130,6 +130,31 @@ else:
 if isStaticBuild:
   echo "Static build detected: skipping rpath/sanitizers"
 
+# --- Warnings as errors ---
+# Every warning in our own modules is an error. The compiler hides warnings of
+# installed packages, except messages a package prints on purpose (`User`), so
+# that one stays a warning. Nim has no switch for all warnings at once.
+# Projects that use NimDrake never read this file.
+var fatal = @[
+  "AboveMaxSizeSet", "AmbiguousLink", "BrokenLink", "CaseTransition",
+  "CommentXIgnored", "CStringConv", "CycleCreated", "Deprecated", "Destructor",
+  "DotLikeOps", "EachIdentIsTuple", "Effect", "EnumConv", "GcMem", "GcUnsafe2",
+  "HoleEnumConv", "IgnoredSymbolInjection", "ImplicitDefaultValue",
+  "ImplicitTemplateRedefinition", "IndexCheck", "InheritFromException",
+  "LanguageXNotSupported", "OctalEscape", "ProveInit", "PtrToCstringConv",
+  "RedefinitionOfLabel", "ResultShadowed", "Spacing", "StmtListLambda",
+  "StrictNotNil", "TypelessParam", "Uninit", "UnknownMagic",
+  "UnknownSubstitutionX", "UnnamedBreak", "UnreachableCode", "UnreachableElse",
+  "UnsafeCode", "UnsafeDefault", "UnsafeSetLen", "UnusedImport",
+  "UnusedImportdoc", "UseBase"]
+when (NimMajor, NimMinor) >= (2, 4):
+  # Off by default: import cycles without {.cyclic.} are deprecated.
+  switch("warning", "ImplicitCyclicImport:on")
+  fatal.add ["ImplicitCyclicImport", "InvalidCmpOp", "LargeStackObject",
+    "LongLiterals", "NotCmp", "TupleTypePragma", "UnreachableExcept"]
+for name in fatal:
+  switch("warningAsError", name & ":on")
+
 # --- Nimble integration ---
 # begin Nimble config (version 2)
 when withDir(thisDir(), system.fileExists("nimble.paths")):

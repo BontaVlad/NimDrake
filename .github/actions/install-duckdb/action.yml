@@ -17,7 +17,7 @@ runs:
     - name: Cache DuckDB (Linux — src/include/)
       if: runner.os == 'Linux'
       id: cache-duckdb-linux
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: src/include
         key: Linux-duckdb-v${{ inputs.version }}
@@ -25,7 +25,7 @@ runs:
     - name: Cache DuckDB (macOS — extracted zip)
       if: runner.os == 'macOS'
       id: cache-duckdb-macos
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: .duckdb-cache
         key: macOs-duckdb-v${{ inputs.version }}
@@ -33,7 +33,7 @@ runs:
     - name: Cache DuckDB (Windows — extracted zip)
       if: runner.os == 'Windows'
       id: cache-duckdb-windows
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: .duckdb-cache
         key: Windows-duckdb-v${{ inputs.version }}

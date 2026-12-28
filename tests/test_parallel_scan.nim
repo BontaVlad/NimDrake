@@ -1,4 +1,4 @@
-import std/[options, strutils]
+import std/options
 import unittest2
 import ../src/nimdrake
 

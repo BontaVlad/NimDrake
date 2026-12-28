@@ -32,7 +32,6 @@ import std/[options, strutils, tables, times]
 import ./qresult
 import ./types
 import ./field_pragmas
-import ./ddl
 import ./compatibility/decimal_compat
 
 template unwrapped[T](_: typedesc[Option[T]]): typedesc[T] = T

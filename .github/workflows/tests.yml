@@ -6,6 +6,7 @@ on:
     paths:
       - 'src/**'
       - 'tests/**'
+      - 'benchmarks/**'
       - '*.nimble'
       - 'justfile'
       - 'config.nims'
@@ -16,6 +17,7 @@ on:
     paths:
       - 'src/**'
       - 'tests/**'
+      - 'benchmarks/**'
       - '*.nimble'
       - 'justfile'
       - 'config.nims'
@@ -51,24 +53,24 @@ jobs:
       # vendor another version, and by test_database, which checks the version.
       DUCKDB_VERSION: ${{ matrix.duckdb }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install just
-        uses: extractions/setup-just@v2
+        uses: extractions/setup-just@v4
 
       - name: Setup MSYS2 (Windows)
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           cache: true
           path-type: inherit
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-ccache
-            mingw-w64-x86_64-pkg-config
-            mingw-w64-x86_64-git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-ccache
+            mingw-w64-ucrt-x86_64-pkg-config
+            mingw-w64-ucrt-x86_64-git
             unzip
 
       - name: Install DuckDB
@@ -89,6 +91,14 @@ jobs:
         with:
           variant: ${{ matrix.duckdb }}
           msys2-shell: ${{ runner.os == 'Windows' }}
+
+      # Nothing else compiles the benchmarks. The Arrow ones need narrow.
+      - name: Check benchmarks
+        if: runner.os == 'Linux'
+        run: |
+          find benchmarks -name 'bench_*.nim' -not -name '*arrow*' -print0 |
+            xargs -0 -P 4 -I {} sh -c \
+              'nim check --hints:off --nimcache:"nimcache/check/$(basename "$1")" "$1"' _ {}
 
       - name: Test
         if: runner.os != 'Windows'
@@ -118,7 +128,7 @@ jobs:
 
       - name: Save ccache
         if: ${{ !cancelled() && steps.ccache.outputs.key != '' && steps.ccache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .ccache
           key: ${{ steps.ccache.outputs.key }}
@@ -152,20 +162,20 @@ jobs:
       NIMBLE_USE_SYSTEM_NIM: "1"
       DUCKDB_VERSION: '1.5.4'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup MSYS2 (Windows)
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           cache: true
           path-type: inherit
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-pkg-config
-            mingw-w64-x86_64-git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkg-config
+            mingw-w64-ucrt-x86_64-git
             unzip
 
       - name: Install DuckDB
@@ -232,10 +242,10 @@ jobs:
       # vendor another version, and by test_database, which checks the version.
       DUCKDB_VERSION: ${{ matrix.duckdb }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install just
-        uses: extractions/setup-just@v2
+        uses: extractions/setup-just@v4
 
       - name: Install Arrow GLib
         uses: ./.github/actions/install-arrow
@@ -267,7 +277,7 @@ jobs:
 
       - name: Save ccache
         if: ${{ !cancelled() && steps.ccache.outputs.key != '' && steps.ccache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .ccache
           key: ${{ steps.ccache.outputs.key }}
@@ -281,7 +291,7 @@ jobs:
       NIMBLE_USE_SYSTEM_NIM: "1"
       DUCKDB_VERSION: '1.5.4'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install DuckDB
         uses: ./.github/actions/install-duckdb
@@ -312,7 +322,7 @@ jobs:
       NIMBLE_USE_SYSTEM_NIM: "1"
       DUCKDB_VERSION: '1.5.4'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install BLAS and LAPACK
         run: sudo apt-get update && sudo apt-get install -y libopenblas-dev liblapack-dev

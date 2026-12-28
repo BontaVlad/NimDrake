@@ -113,12 +113,16 @@ type
     ## Wraps a complex argument so the generic row decoder sees one Option cell.
     value: Option[T]
 
-  ComplexWriter = object
-    ## Temp vector + selection vector used to copy `duckdb_value`s into rows of
-    ## the output vector; owns both handles and the output logical type.
-    ltype: LogicalType
-    tmp: duckdb_vector
+  TempVector = object
+    ## Owns a one-row vector and the selection vector that picks its row.
+    vec: duckdb_vector
     sel: duckdb_selection_vector
+
+  ComplexWriter = object
+    ## Copies `duckdb_value`s through a temp vector into rows of the output
+    ## vector; owns the temp vector and the output logical type.
+    ltype: LogicalType
+    tmp: TempVector
 
 proc argValid[T](a: ScalarArg[T]): bool {.inline.} = a.value.isSome
 proc argGet[T](a: ScalarArg[T]): T {.inline.} = a.value.get
@@ -159,18 +163,17 @@ proc enumToRaw[T: enum](v: T): uint {.inline.} =
 proc rawToEnum[T: enum](raw: uint): T {.inline.} =
   enumAt[T](int(raw))
 
-proc `=destroy`(w: ComplexWriter) =
-  if w.sel != nil:
-    duckdb_destroy_selection_vector(w.sel)
-  if w.tmp != nil:
-    duckdb_destroy_vector(addr w.tmp)
-  `=destroy`(w.ltype)
+proc `=destroy`(t: TempVector) =
+  if t.sel != nil:
+    duckdb_destroy_selection_vector(t.sel)
+  if t.vec != nil:
+    duckdb_destroy_vector(addr t.vec)
 
 proc initComplexWriter(output: duckdb_vector): ComplexWriter =
   result.ltype = newLogicalType(duckdb_vector_get_column_type(output))
-  result.tmp = duckdb_create_vector(result.ltype.handle, 1)
-  result.sel = duckdb_create_selection_vector(1)
-  duckdb_selection_vector_get_data_ptr(result.sel)[] = 0
+  result.tmp.vec = duckdb_create_vector(result.ltype.handle, 1)
+  result.tmp.sel = duckdb_create_selection_vector(1)
+  duckdb_selection_vector_get_data_ptr(result.tmp.sel)[] = 0
 
 proc setOutputNull(output: duckdb_vector, row: int) {.inline.} =
   duckdb_vector_ensure_validity_writable(output)
@@ -181,8 +184,8 @@ proc writeComplex[T](w: var ComplexWriter, output: duckdb_vector, row: int,
                      value: T) =
   var dv = toDuckValue(toNimValue(value), w.ltype)
   defer: duckdb_destroy_value(addr dv)
-  duckdb_vector_reference_value(w.tmp, dv)
-  duckdb_vector_copy_sel(w.tmp, output, w.sel, 1, 0, row.idx_t)
+  duckdb_vector_reference_value(w.tmp.vec, dv)
+  duckdb_vector_copy_sel(w.tmp.vec, output, w.tmp.sel, 1, 0, row.idx_t)
 
 proc readVarargs[kt: static DuckType, T](
     raw: duckdb_data_chunk, firstCol, row, size: int,
@@ -227,6 +230,8 @@ type
 proc classifyType(t: NimNode): ParamKind =
   if repr(t) == "DecimalType":
     return pkDecimal
+  if repr(t) == "DuckStringRef": # an object, but holds a VARCHAR
+    return pkScalar
   let impl = getTypeImpl(t)
   case impl.kind
   of nnkEnumTy:
@@ -651,11 +656,13 @@ macro registerScalar*(con: typed, procSym: typed,
   ##   the unwrapped value when it returns `some(v)`.
   ##
   ## Example:
+  ##   ```nim
   ##   import std/options
   ##   proc coalesceLabel(s: Option[string]): string =
   ##     if s.isSome: s.get else: "missing"
   ##   proc safeDiv(a, b: int64): Option[float64] =
   ##     if b == 0: none(float64) else: some(a.float64 / b.float64)
+  ##   ```
   ##
   ## Type contract: scalar params/returns are the types supported by
   ## `duckTypeDotExpr` (bool, ints, uints, floats, string, ``seq[byte]``,

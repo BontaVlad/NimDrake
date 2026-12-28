@@ -57,7 +57,7 @@
 ## `Vector[kt].[]` does not exist for complex kinds — use the typed container
 ## views or the descent procs.
 
-import std/[tables, math, times, strformat, macros, locks, options]
+import std/[tables, times, strformat, macros, locks, options]
 import nint128
 import uuid4
 

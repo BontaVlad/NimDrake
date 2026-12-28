@@ -1,4 +1,4 @@
-import std/[times, strformat, math]
+import std/[times, strformat]
 import unittest2
 import nint128
 import ../src/[types, database, query, qresult, codec]
