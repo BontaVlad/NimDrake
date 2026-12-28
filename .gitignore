@@ -9,8 +9,6 @@ docs/cookbook/assets/
 docs/cookbook/book.json
 docs/cookbook/**/*.log
 testresults/
-src/nimdrake
-!src/nimdrake/
 benchmarks/benchmark_vector
 benchmarks/heaptrack.nim.1.gz
 benchmarks/nim-heaptrack/
@@ -24,6 +22,10 @@ src/lib/
 tests/*
 !tests/*.*
 !tests/*/
+# Stray compiled module binaries (`nim c src/<module>.nim`, no file extension)
+src/*
+!src/*.*
+!src/*/
 
 # CI cache for DuckDB downloads (macOS/Windows)
 .duckdb-cache/
