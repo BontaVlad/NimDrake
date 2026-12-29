@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ColumnView.readCell(kt, i)`: reads one cell like `bindAs(kt)[i]` without
+  copying the chunk reference, for per-cell reads in a loop (scalar kinds).
 - Cross-compilation for platforms DuckDB publishes no library for, starting
   with 32-bit ARM (`linux-armv7`): `just build-duckdb` builds DuckDB with zig,
   `-d:nimdrakeTarget` builds a program for the target, and `just cross-test`
