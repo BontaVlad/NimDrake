@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Typed fetch (`all`, `toSeq`, `toSeqInto`) decodes objects a column at a
+  time when every field is a scalar, enum or `DateTime`, or an `Option` of
+  one, and no longer copies a column view per cell: about 1.6x fewer
+  instructions per row decoding TPC-H `customer`, and an orders table with a
+  DATE, an ENUM and nullable columns 1.46x faster.
+- `items` over a fixed-width vector without a NULL mask reads the buffer
+  directly.
 - The per-connection statement cache is on by default
   (`DefaultStatementCacheSize`, 32 statements): repeating a parameterized
   query (`con.all(T, sql, args)`, the `query` DSL) no longer re-prepares it,
@@ -17,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `clearStatementCache` after such a change, or set `statementCacheSize = 0`.
 - The `query` DSL runs SQL without parameters directly, and with parameters
   through `execute(con, sql, args)`, so it uses the statement cache.
+- The DuckDB 1.5 release NimDrake installs by default and tests in CI is
+  1.5.6 (was 1.5.4), the latest patch of the 1.5 line, which DuckDB supports
+  until March 2027. `DUCKDB_VERSION=2.0.1` still selects DuckDB 2.0 LTS.
 
 ### Added
 
@@ -31,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without running it.
 - `con.statementCacheStats` reports the statement cache's hits, misses,
   evictions, size and capacity; `resetStatementCacheStats` zeroes them.
+- `ColumnView.readCell(kt, i)`: reads one cell like `bindAs(kt)[i]` without
+  copying the chunk reference, for per-cell reads in a loop (scalar kinds).
 - Cross-compilation for platforms DuckDB publishes no library for, starting
   with 32-bit ARM (`linux-armv7`): `just build-duckdb` builds DuckDB with zig,
   `-d:nimdrakeTarget` builds a program for the target, and `just cross-test`
@@ -49,6 +61,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   intervals and `int`/`uint` parameters of scalar, aggregate and table
   functions did not compile, and DuckDB's ±infinity dates ended in an
   `OverflowDefect`.
+- Builds with `--strings:sso` (Nim 2.4): ENUM types (and STRUCTs or
+  `register(seq)` tables with an enum field) came out `Invalid`, STRUCT values
+  built from a `NimValue` could get wrong field names, and `execute`/
+  `newStatement` read short SQL text from freed stack memory. `uuid4` is
+  taken from a patched vendored copy there, since the package does not
+  compile under SSO.
+
+### Removed
+
+- The exported `Query` → `cstring` converter (`toBase`). It returned a pointer
+  into its own by-value argument, which dangles under `--strings:sso`; use
+  `string(query).cstring` while the `Query` is alive.
 
 ## [0.1.0] - 2026-12-24
 

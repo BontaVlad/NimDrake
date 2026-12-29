@@ -45,7 +45,7 @@ jobs:
           - ubuntu-24.04
           - windows-latest
         duckdb:
-          - '1.5.4'
+          - '1.5.6'
           - '2.0.1'
     env:
       NIMBLE_USE_SYSTEM_NIM: "1"
@@ -160,7 +160,7 @@ jobs:
           - windows-latest
     env:
       NIMBLE_USE_SYSTEM_NIM: "1"
-      DUCKDB_VERSION: '1.5.4'
+      DUCKDB_VERSION: '1.5.6'
     steps:
       - uses: actions/checkout@v7
 
@@ -234,7 +234,7 @@ jobs:
       fail-fast: false
       matrix:
         duckdb:
-          - '1.5.4'
+          - '1.5.6'
           - '2.0.1'
     env:
       NIMBLE_USE_SYSTEM_NIM: "1"
@@ -289,7 +289,7 @@ jobs:
     timeout-minutes: 20
     env:
       NIMBLE_USE_SYSTEM_NIM: "1"
-      DUCKDB_VERSION: '1.5.4'
+      DUCKDB_VERSION: '1.5.6'
     steps:
       - uses: actions/checkout@v7
 
@@ -320,7 +320,7 @@ jobs:
     timeout-minutes: 20
     env:
       NIMBLE_USE_SYSTEM_NIM: "1"
-      DUCKDB_VERSION: '1.5.4'
+      DUCKDB_VERSION: '1.5.6'
     steps:
       - uses: actions/checkout@v7
 

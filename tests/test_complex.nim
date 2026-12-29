@@ -1,7 +1,7 @@
 import std/[tables, strutils]
 import unittest2
 import nint128
-import uuid4
+import ../src/compatibility/uuid4_compat
 import ../src/[types, database, query, qresult, nested, exceptions]
 
 proc normalize(x: string): string =

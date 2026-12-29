@@ -80,7 +80,7 @@ south: 80.0
 | | Supported |
 |---|---|
 | Nim | 2.2.6 or newer |
-| DuckDB | 1.5.4 (default) and 2.0.1 |
+| DuckDB | 1.5.6 (default) and 2.0.1 |
 | Linux | amd64, arm64; 32-bit ARM by [cross-compiling](#cross-compiling) |
 | macOS | Intel and Apple Silicon |
 | Windows | amd64, arm64 |
@@ -103,7 +103,7 @@ requires "https://github.com/BontaVlad/NimDrake"
 ### DuckDB library
 
 The installation downloads the DuckDB library for your platform and verifies its
-SHA-256 checksum. Set `DUCKDB_VERSION` to install 2.0.1 instead of 1.5.4:
+SHA-256 checksum. Set `DUCKDB_VERSION` to install 2.0.1 instead of 1.5.6:
 
 ```bash
 DUCKDB_VERSION=2.0.1 nimble install https://github.com/BontaVlad/NimDrake
@@ -262,6 +262,26 @@ for chunk in result:
   for i in 0 ..< squares.len:
     echo squares[i]
 ```
+
+For numeric scans, `rawData` gives an `openArray` over the buffer. Passing
+those to a proc is the fastest loop (no per-row checks; a NULL row's value is
+unspecified, so check `valid(i)` if the column can hold NULLs):
+
+```nim
+proc revenue(price, disc: openArray[float64]): float =
+  for i in 0 ..< price.len: result += price[i] * (1.0 - disc[i])
+
+var total = 0.0
+for chunk in con.execute("SELECT price, discount FROM sales"):
+  total += revenue(chunk.bindAs(0, DuckType.Double).rawData,
+                   chunk.bindAs(1, DuckType.Double).rawData)
+```
+
+`con.execute` fetches the whole result before the loop starts; for large
+scans, `con.executeStreaming(statement)` hands over each chunk as DuckDB
+produces it, which keeps the data in cache. Likewise `con.all(T, sql)` builds
+the whole result as a `seq[T]`, while `for row in con.stream(T, sql)` decodes
+one chunk at a time.
 
 Nested columns have typed views too:
 
