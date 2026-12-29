@@ -151,11 +151,11 @@ narrow_dir := justfile_directory() / ".." / "narrow"
 
 # DuckDB:Arrow GLib pairs for docker-matrix, covering both ends of the
 # supported ranges (DuckDB 1.5-2.0, Arrow GLib 24-26).
-docker_pairs := "1.5.4:24.0.0 2.0.1:26.0.1"
+docker_pairs := "1.5.6:24.0.0 2.0.1:26.0.1"
 
 # Sources are mounted read-only; nothing is installed on the host. Pass an
 # empty arrow ("") to skip the Arrow tests. Extra args go to `just test`.
-#   just docker-test 1.5.4 24.0.0 8
+#   just docker-test 1.5.6 24.0.0 8
 # Run the suites in a clean Ubuntu container with pinned DuckDB and Arrow GLib.
 docker-test duckdb="2.0.1" arrow="26.0.1" *args="":
     #!/usr/bin/env bash

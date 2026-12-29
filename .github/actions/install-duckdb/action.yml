@@ -3,9 +3,9 @@ description: 'Download, cache, and install libduckdb for the current OS'
 
 inputs:
   version:
-    description: 'DuckDB version to install (1.5.4 or 2.0.1)'
+    description: 'DuckDB version to install (1.5.6 or 2.0.1)'
     required: false
-    default: '1.5.4'
+    default: '1.5.6'
   msys2-shell:
     description: 'Use the msys2 shell for commands (Windows only)'
     required: false
@@ -44,7 +44,7 @@ runs:
       run: |
         set -euo pipefail
         D="src/include"; V="v${{ inputs.version }}"
-        if [ "${{ inputs.version }}" = "1.5.4" ]; then
+        if [ "${{ inputs.version }}" = "1.5.6" ]; then
           A="libduckdb-linux-amd64.zip"
         else
           A="duckdb-shared-libs-linux-amd64.tar.gz"
@@ -66,7 +66,7 @@ runs:
       shell: bash
       run: |
         mkdir -p .duckdb-cache
-        if [ "${{ inputs.version }}" = "1.5.4" ]; then
+        if [ "${{ inputs.version }}" = "1.5.6" ]; then
           A="libduckdb-osx-universal.zip"
         else
           A="duckdb-shared-libs-osx-universal.tar.gz"
@@ -91,7 +91,7 @@ runs:
       shell: ${{ inputs.msys2-shell == 'true' && 'msys2 {0}' || 'bash' }}
       run: |
         mkdir -p .duckdb-cache
-        if [ "${{ inputs.version }}" = "1.5.4" ]; then
+        if [ "${{ inputs.version }}" = "1.5.6" ]; then
           A="libduckdb-windows-amd64.zip"
         else
           A="duckdb-shared-libs-windows-amd64.tar.gz"

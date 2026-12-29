@@ -9,7 +9,7 @@
 ARG UBUNTU_VERSION=24.04
 FROM ubuntu:${UBUNTU_VERSION}
 
-ARG DUCKDB_VERSION=1.5.4
+ARG DUCKDB_VERSION=1.5.6
 # Required for DuckDB releases not listed in install_duckdb below.
 ARG DUCKDB_SHA256=""
 # Empty: no Arrow GLib, so only the non-Arrow suites can run.
@@ -34,7 +34,7 @@ RUN apt-get update \
 # on download (the release publishes none).
 RUN set -eu; \
     case "${DUCKDB_VERSION}" in \
-      1.5.4) sum=838d98a85e697bab9935010c88a8c67d3312ccedcab4cb4a0ba01da65113bb70 ;; \
+      1.5.6) sum=b845005f5132a7d8180057c35e14a7626632258782f871a90861b19c1c03841b ;; \
       2.0.1) sum=e25502612fed533a243b61f23a2a574daad030e7e88906222a5f0ab30d06769e ;; \
       *)     sum="${DUCKDB_SHA256}" ;; \
     esac; \

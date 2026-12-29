@@ -44,7 +44,7 @@ In a NimDrake source checkout, download the pinned library with:
 just fetch-lib
 ```
 
-This installs DuckDB 1.5.4. The same bindings also work with DuckDB 2.0.1; set
+This installs DuckDB 1.5.6. The same bindings also work with DuckDB 2.0.1; set
 `DUCKDB_VERSION` to download it instead:
 
 ```bash

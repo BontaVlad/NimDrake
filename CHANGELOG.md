@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The DuckDB 1.5 release NimDrake installs by default and tests in CI is
+  1.5.6 (was 1.5.4), the latest patch of the 1.5 line, which DuckDB supports
+  until March 2027. `DUCKDB_VERSION=2.0.1` still selects DuckDB 2.0 LTS.
+
 ### Added
 
 - Cross-compilation for platforms DuckDB publishes no library for, starting
