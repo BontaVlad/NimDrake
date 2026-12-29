@@ -9,9 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Typed fetch (`all`, `toSeq`, `toSeqInto`) decodes flat objects a column at
-  a time and no longer copies a column view per cell: about 1.6x fewer
-  instructions per row decoding TPC-H `customer`.
+- Typed fetch (`all`, `toSeq`, `toSeqInto`) decodes objects a column at a
+  time when every field is a scalar, enum or `DateTime`, or an `Option` of
+  one, and no longer copies a column view per cell: about 1.6x fewer
+  instructions per row decoding TPC-H `customer`, and an orders table with a
+  DATE, an ENUM and nullable columns 1.46x faster.
 - `items` over a fixed-width vector without a NULL mask reads the buffer
   directly.
 
