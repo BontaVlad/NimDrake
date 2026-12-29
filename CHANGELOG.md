@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Typed fetch (`all`, `toSeq`, `toSeqInto`) decodes objects a column at a
+  time when every field is a scalar, enum or `DateTime`, or an `Option` of
+  one, and no longer copies a column view per cell: about 1.6x fewer
+  instructions per row decoding TPC-H `customer`, and an orders table with a
+  DATE, an ENUM and nullable columns 1.46x faster.
+- `items` over a fixed-width vector without a NULL mask reads the buffer
+  directly.
 - The per-connection statement cache is on by default
   (`DefaultStatementCacheSize`, 32 statements): repeating a parameterized
   query (`con.all(T, sql, args)`, the `query` DSL) no longer re-prepares it,
@@ -23,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ColumnView.readCell(kt, i)`: reads one cell like `bindAs(kt)[i]` without
+  copying the chunk reference, for per-cell reads in a loop (scalar kinds).
 - Cross-compilation for platforms DuckDB publishes no library for, starting
   with 32-bit ARM (`linux-armv7`): `just build-duckdb` builds DuckDB with zig,
   `-d:nimdrakeTarget` builds a program for the target, and `just cross-test`
