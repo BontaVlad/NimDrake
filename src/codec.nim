@@ -25,8 +25,8 @@ import std/[times, math]
 import std/importutils
 import nint128
 export nint128
-import uuid4
-export uuid4
+import ./compatibility/uuid4_compat
+export uuid4_compat
 import /[ffi, types]
 import /compatibility/decimal_compat
 export decimal_compat

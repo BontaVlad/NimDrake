@@ -45,13 +45,13 @@ dev:
 
 # Tasks
 
-# DUCKDB_VERSION selects the release to fetch; 1.5.4 stays the default.
-const supportedDuckdbVersions = ["1.5.4", "2.0.1"]
+# DUCKDB_VERSION selects the release to fetch; 1.5.6 stays the default.
+const supportedDuckdbVersions = ["1.5.6", "2.0.1"]
 
 proc fetchLib() =
   let requestedVersion = getEnv("DUCKDB_VERSION")
   let version =
-    if requestedVersion.len == 0: "1.5.4"
+    if requestedVersion.len == 0: "1.5.6"
     else: requestedVersion
   if version notin supportedDuckdbVersions:
     echo "Unsupported DUCKDB_VERSION: ", version,
@@ -90,21 +90,21 @@ proc fetchLib() =
     quit(1)
 
   let asset =
-    if version == "1.5.4": "libduckdb-" & platform & ".zip"
+    if version == "1.5.6": "libduckdb-" & platform & ".zip"
     else: "duckdb-shared-libs-" & platform & ".tar.gz"
   let expectedSha256 =
-    if version == "1.5.4":
+    if version == "1.5.6":
       case platform
       of "linux-amd64":
-        "838d98a85e697bab9935010c88a8c67d3312ccedcab4cb4a0ba01da65113bb70"
+        "b845005f5132a7d8180057c35e14a7626632258782f871a90861b19c1c03841b"
       of "linux-arm64":
-        "7e154fd14d5b7afd7c9f36071000bf4badd3fa57a125cf7dc596f2c5ad82c1b2"
+        "b72ed9f05003f5e9d2015f7ceada6416b377d9dd33169cdde3c9e33897856eee"
       of "osx-universal":
-        "3f3c52970ad1407ec5037062e1a5e575b24bd5b993c889f89fe5876eff47782c"
+        "e0bc007d9b0094c0970ac1847a8601d10aad07cbd2910ce586ec810f77b638d6"
       of "windows-amd64":
-        "74e73afd3b010c6f310e14a961fff679f876952bc196f82584b0e2e76d11a91f"
+        "44cf59583f9951d2cb09b1bf115a63ecb2d8901e363903029d86c7d8683fe96a"
       of "windows-arm64":
-        "8056a9fc58a7c0ced9ebd5eb804e1bd2caf0e1ffb6711c8bd0c3ac0558a7da7f"
+        "c63285647e94c46d309b60d5dd1ff3cb2cdf9ca03e415a818ff7d8dbf838e0e8"
       else: ""
     else:
       case platform
@@ -175,7 +175,7 @@ proc fetchLib() =
   elif defined(macosx):
     run "tar -xf " & quoteShell(archivePath) & " -C " & quoteShell(downloadDir)
   else:
-    if version == "1.5.4":
+    if version == "1.5.6":
       run "unzip -q -o " & quoteShell(archivePath) & " -d " &
         quoteShell(downloadDir) & " || bsdtar -xf " & quoteShell(archivePath) &
         " -C " & quoteShell(downloadDir)

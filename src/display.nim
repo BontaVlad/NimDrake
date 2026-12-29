@@ -8,7 +8,7 @@
 import std/[sequtils, json]
 import terminaltables
 import nint128
-import uuid4
+import ./compatibility/uuid4_compat
 
 import /[ffi, qresult, types, codec, nested]
 

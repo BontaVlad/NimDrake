@@ -60,7 +60,7 @@ south: 80.0
 ## Features
 
 - **Queries:** materialized and streaming results, prepared statements, scripts,
-  transactions, and an optional statement cache.
+  transactions, and a per-connection statement cache (on by default).
 - **Fast reads:** typed views over DuckDB's own column buffers, without copying
   primitive columns.
 - **Nim types:** rows as objects or tuples, tables created from Nim types, and
@@ -70,7 +70,8 @@ south: 80.0
 - **Extend DuckDB in Nim:** scalar, aggregate, and table functions, casts,
   replacement scans, and `COPY` file formats.
 - **Query DSL:** SQL generated at compile time from Nim syntax.
-- **Query profiles:** DuckDB's profile of a query as a tree of Nim objects.
+- **Query profiles:** DuckDB's profile of a query as Nim objects, printable
+  one operator per line, with wall time, CPU time and rows per operator.
 - **Optional:** [Apache Arrow](#arrow) import and export, and
   [Arraymancer](#arraymancer) tensors as views.
 
@@ -79,7 +80,7 @@ south: 80.0
 | | Supported |
 |---|---|
 | Nim | 2.2.6 or newer |
-| DuckDB | 1.5.4 (default) and 2.0.1 |
+| DuckDB | 1.5.6 (default) and 2.0.1 |
 | Linux | amd64, arm64; 32-bit ARM by [cross-compiling](#cross-compiling) |
 | macOS | Intel and Apple Silicon |
 | Windows | amd64, arm64 |
@@ -102,7 +103,7 @@ requires "https://github.com/BontaVlad/NimDrake"
 ### DuckDB library
 
 The installation downloads the DuckDB library for your platform and verifies its
-SHA-256 checksum. Set `DUCKDB_VERSION` to install 2.0.1 instead of 1.5.4:
+SHA-256 checksum. Set `DUCKDB_VERSION` to install 2.0.1 instead of 1.5.6:
 
 ```bash
 DUCKDB_VERSION=2.0.1 nimble install https://github.com/BontaVlad/NimDrake
@@ -333,6 +334,21 @@ The block commits when it finishes and rolls back if it raises:
 ```nim
 con.transaction:
   con.execute("INSERT INTO people VALUES (999, 'inside', true)")
+```
+
+### Profile a query
+
+`profileQuery` runs a query and returns DuckDB's profile; printing it shows
+one operator per line with its rows, time and details such as pushed-down
+filters (the profile readers need DuckDB 2.x):
+
+```nim
+let p = con.profileQuery("SELECT count(*) FROM 'events/*.parquet' WHERE kind = 'click'")
+echo p                        # QUERY latency=0.0305s cpu=0.5084s, then the operators
+echo p.cpuTime / p.latency    # threads the query kept busy
+for scan in p.find("TABLE_SCAN"):
+  echo scan.rows, " rows in ", scan.timing, " s"
+echo con.statementCacheStats  # hits, misses, evictions of the statement cache
 ```
 
 ## Extend DuckDB
