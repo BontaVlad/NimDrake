@@ -121,23 +121,28 @@ proc clearStatementCache*(con: Connection) =
   destroyStatement(con.p.detachedStmt.stmt)
   con.p.detachedStmt.sql.setLen(0)
 
+const DefaultStatementCacheSize* = 32
+  ## Prepared statements a new connection keeps (see `statementCacheSize=`).
+
 proc statementCacheSize*(con: Connection): int {.inline.} =
-  ## Maximum number of prepared statements kept on this connection; `0` (the
-  ## default) means the cache is off.
+  ## Maximum number of prepared statements kept on this connection; `0` means
+  ## the cache is off. New connections start at `DefaultStatementCacheSize`.
   con.p.stmtCacheCap
 
 proc `statementCacheSize=`*(con: Connection, n: int) =
   ## Keeps up to `n` prepared statements on this connection, so running the same
-  ## SQL text with arguments again skips parsing and planning. `0` (the
-  ## default) turns the cache off; shrinking drops the least recently used
-  ## statements first.
+  ## SQL text with arguments again skips parsing and planning: a repeated
+  ## parameterized query (`con.all(T, sql, args)`, the `query` DSL) then costs
+  ## about what a hand-prepared statement does, instead of about twice as much.
+  ## On by default (`DefaultStatementCacheSize`); `0` turns it off; shrinking
+  ## drops the least recently used statements first.
   ##
-  ## The cache is opt-in because a kept plan can go stale. DuckDB notices changed
-  ## tables, but a kept plan can miss: new files matching a glob such as
-  ## `'logs/*.parquet'`, a replaced macro, a replaced view that reads no table,
-  ## `SET VARIABLE`, and settings that change how SQL is interpreted. Call
-  ## `clearStatementCache` after such a change, or leave the cache off for a
-  ## connection that depends on them.
+  ## A kept plan can go stale. DuckDB notices changed tables, but a kept plan
+  ## can miss: new files matching a glob such as `'logs/*.parquet'`, a
+  ## replaced macro, a replaced view that reads no table, `SET VARIABLE`, and
+  ## settings that change how SQL is interpreted. Call `clearStatementCache`
+  ## after such a change, or set the size to `0` for a connection that depends
+  ## on them.
   if n < 0:
     raise newException(ValueError, "statement cache size must be >= 0")
   con.p.stmtCacheCap = n
@@ -219,6 +224,7 @@ proc connect*(db: Database): Connection =
 
   result = Connection(p: new(ref ConnObj))
   result.p.db = db.p              # atomic-refcounted copy: safe from any thread
+  result.p.stmtCacheCap = DefaultStatementCacheSize
   check(
     duckdbConnect(db.p[].handle, result.p.handle.addr),
     "Failed to connect to database",
