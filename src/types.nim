@@ -14,7 +14,7 @@
 ##   `TIMESTAMP WITH TIME ZONE`, carried as `ZonedTime`).
 import std/[times, dynlib]
 import nint128
-import uuid4
+import ./compatibility/uuid4_compat
 
 import /[ffi, exceptions]
 

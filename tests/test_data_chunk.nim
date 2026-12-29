@@ -1,7 +1,7 @@
 import unittest2
 import std/[strutils, times]
 import nint128
-import uuid4
+import ../src/compatibility/uuid4_compat
 import ../src/[database, query, qresult, types, codec, ffi]
 
 suite "DataChunk read-only API":

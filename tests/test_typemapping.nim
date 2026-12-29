@@ -1,7 +1,7 @@
 import std/[times]
 import unittest2
 import nint128
-import uuid4
+import ../src/compatibility/uuid4_compat
 import ../src/[ffi, types, qresult, codec]
 
 type UnsupportedType = object

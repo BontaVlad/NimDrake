@@ -60,7 +60,7 @@ south: 80.0
 ## Features
 
 - **Queries:** materialized and streaming results, prepared statements, scripts,
-  transactions, and an optional statement cache.
+  transactions, and a per-connection statement cache (on by default).
 - **Fast reads:** typed views over DuckDB's own column buffers, without copying
   primitive columns.
 - **Nim types:** rows as objects or tuples, tables created from Nim types, and
@@ -79,7 +79,7 @@ south: 80.0
 | | Supported |
 |---|---|
 | Nim | 2.2.6 or newer |
-| DuckDB | 1.5.4 (default) and 2.0.1 |
+| DuckDB | 1.5.6 (default) and 2.0.1 |
 | Linux | amd64, arm64; 32-bit ARM by [cross-compiling](#cross-compiling) |
 | macOS | Intel and Apple Silicon |
 | Windows | amd64, arm64 |
@@ -102,7 +102,7 @@ requires "https://github.com/BontaVlad/NimDrake"
 ### DuckDB library
 
 The installation downloads the DuckDB library for your platform and verifies its
-SHA-256 checksum. Set `DUCKDB_VERSION` to install 2.0.1 instead of 1.5.4:
+SHA-256 checksum. Set `DUCKDB_VERSION` to install 2.0.1 instead of 1.5.6:
 
 ```bash
 DUCKDB_VERSION=2.0.1 nimble install https://github.com/BontaVlad/NimDrake

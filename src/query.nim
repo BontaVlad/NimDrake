@@ -87,10 +87,6 @@ converter toBase*(a: Appender): duckdbappender =
   ## Adapts an `Appender` to the underlying duckdb handle for FFI calls.
   cast[duckdbappender](a)
 
-converter toBase*(q: Query): cstring =
-  ## Exposes the raw SQL text of a `Query`; prefer the `exec*` procs.
-  q.cstring
-
 converter toBase*(s: string): Query =
   ## Lets any `string` be passed where a `Query` is expected.
   Query(s)
@@ -134,7 +130,7 @@ proc newStatement*(con: Connection, query: Query): Statement =
   ## Raises `OperationError` if the SQL is invalid or uses an unsupported
   ## feature; nothing is executed until you call one of the `execute*` procs.
   result = Statement(nil)
-  let error = duckdbPrepare(con.rawHandle, query, result.addr)
+  let error = duckdbPrepare(con.rawHandle, string(query).cstring, result.addr)
   if error:
     let errorMessage = duckdb_prepare_error(result)
     raise newException(OperationError, $errorMessage)
@@ -689,7 +685,7 @@ proc execute*(con: Connection, query: Query): QResult[Materialized] {.discardabl
   ## Executes a raw query, materializing results upfront.
   ## Use `executeStreaming(con, newStatement(con, query))` for streaming results.
   var raw: duckdb_result
-  checkResult(duckdb_query(con.rawHandle, query, raw.addr),
+  checkResult(duckdb_query(con.rawHandle, string(query).cstring, raw.addr),
     raw, "execute query")
   result = newQResult(QResult[Materialized], raw)
 

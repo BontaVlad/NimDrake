@@ -1281,14 +1281,17 @@ proc toDuckValue*(nv: NimValue): duckdb_value =
           duckdb_destroy_value(v.addr)
       if structType != nil:
         duckdb_destroy_logical_type(structType.addr)
-    for i, (name, el) in nv.fields:
-      let dt = duckTypeOfNimValue(el)
+    for i in 0 ..< nv.fields.len:
+      let dt = duckTypeOfNimValue(nv.fields[i][1])
       if dt.isNone:
         raise newException(ValueError,
-          "cannot derive a DuckDB type for struct member '" & name &
-          "' (kind " & $el.kind & ")")
+          "cannot derive a DuckDB type for struct member '" & nv.fields[i][0] &
+          "' (kind " & $nv.fields[i][1].kind & ")")
       mtypes[i] = duckdb_create_logical_type(duckdb_type(dt.get.ord))
-      mnamesC[i] = name.cstring
+      # Point at the name stored in `nv.fields`, not a loop-local copy: under
+      # --strings:sso a short string's bytes live inside the string object, so
+      # a copy's cstring dangles once the loop variable goes out of scope.
+      mnamesC[i] = nv.fields[i][0].cstring
     structType = duckdb_create_struct_type(
       cast[ptr duckdb_logical_type](mtypes[0].addr),
       cast[ptr cstring](mnamesC[0].addr), nv.fields.len.idx_t)
