@@ -33,6 +33,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   intervals and `int`/`uint` parameters of scalar, aggregate and table
   functions did not compile, and DuckDB's ±infinity dates ended in an
   `OverflowDefect`.
+- Builds with `--strings:sso` (Nim 2.4): ENUM types (and STRUCTs or
+  `register(seq)` tables with an enum field) came out `Invalid`, STRUCT values
+  built from a `NimValue` could get wrong field names, and `execute`/
+  `newStatement` read short SQL text from freed stack memory. `uuid4` is
+  taken from a patched vendored copy there, since the package does not
+  compile under SSO.
+
+### Removed
+
+- The exported `Query` → `cstring` converter (`toBase`). It returned a pointer
+  into its own by-value argument, which dangles under `--strings:sso`; use
+  `string(query).cstring` while the `Query` is alive.
 
 ## [0.1.0] - 2026-12-24
 

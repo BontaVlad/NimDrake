@@ -1,7 +1,7 @@
 import std/[json, times, sequtils, options]
 import unittest2
 import ../src/compatibility/decimal_compat  # DecimalType on every target
-import uuid4
+import ../src/compatibility/uuid4_compat
 import ../src/nimdrake
 import nimdrake/dsl/queries
 

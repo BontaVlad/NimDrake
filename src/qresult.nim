@@ -59,7 +59,7 @@
 
 import std/[tables, times, strformat, macros, locks, options]
 import nint128
-import uuid4
+import ./compatibility/uuid4_compat
 
 import /[ffi, types, codec, exceptions]
 import /compatibility/decimal_compat

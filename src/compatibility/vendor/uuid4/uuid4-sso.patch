@@ -1,0 +1,11 @@
+--- a/uuid4.nim
++++ b/uuid4.nim
+@@ -107,7 +107,7 @@
+ 
+ proc hexify(bytes: openArray[uint8]): string =
+   for byte in bytes:
+-    result = result & fmt"{byte:02x}"
++    result.add toHex(byte, 2).toLowerAscii
+ 
+ proc `$`*(self: Uuid): string =
+   result =
