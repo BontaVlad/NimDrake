@@ -34,7 +34,7 @@ import
     replacement_scans, display,
     table_scan, aggregate_functions, catalog, transaction, exceptions,
     struct_mapping, ddl, field_pragmas, fetch, files, seq_source, batch,
-    profiling,
+    profiling, stats,
   ]
 
 when defined(features.nimdrake.arrow):
@@ -62,7 +62,7 @@ export
   display,
   table_scan, aggregate_functions, catalog, transaction, exceptions,
   struct_mapping, ddl, field_pragmas, fetch, files, seq_source, batch,
-  profiling
+  profiling, stats
 
 when defined(features.nimdrake.arrow):
   export arrow, narrow_table_scan
