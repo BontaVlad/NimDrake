@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The `query` DSL runs SQL without parameters directly, and with parameters
+  through `execute(con, sql, args)`, so it uses the statement cache.
+
 ### Added
 
 - Cross-compilation for platforms DuckDB publishes no library for, starting

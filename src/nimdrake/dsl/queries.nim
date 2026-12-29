@@ -932,19 +932,24 @@ proc buildQueryBody(con, body: NimNode, typedResult: NimNode = nil): NimNode {.c
   expectKind con, {nnkIdent, nnkSym, nnkDotExpr, nnkCall, nnkBracketExpr,
                    nnkHiddenStdConv, nnkHiddenCallConv, nnkCheckedFieldExpr,
                    nnkDerefExpr, nnkAddr, nnkPar}
-  let stmtSym = genSym(nskLet, "stmt")
+  # Without parameters the SQL runs directly; with parameters it goes through
+  # `execute(con, query, args)`, which reuses the connection's prepared
+  # statement when `statementCacheSize` is on, as `con.all(T, sql, args)` does.
+  let sqlArg = newCall(bindSym"Query", newLit(sql))
+  let call =
+    if q.params.len > 0:
+      var args = newNimNode(nnkTupleConstr)
+      for p in q.params:
+        args.add p
+      newCall(bindSym"execute", con, sqlArg, args)
+    else:
+      newCall(bindSym"execute", con, sqlArg)
   result = newStmtList()
-  result.add newLetStmt(stmtSym, newCall(bindSym"newStatement", con, newLit(sql)))
-  if q.params.len > 0:
-    for i, p in q.params:
-      result.add newTree(nnkDiscardStmt, newCall(bindSym"bindVal",
-        stmtSym, newLit(i + 1), p))
   if typedResult.isNil:
-    result.add newCall(bindSym"executeMaterialized", con, stmtSym)
+    result.add call
   else:
     let resSym = genSym(nskLet, "res")
-    result.add newLetStmt(resSym,
-      newCall(bindSym"executeMaterialized", con, stmtSym))
+    result.add newLetStmt(resSym, call)
     result.add newCall(bindSym"queryResultAs", resSym, typedResult)
 
 macro query*(con: typed; args: varargs[untyped]): untyped =
@@ -955,9 +960,10 @@ macro query*(con: typed; args: varargs[untyped]): untyped =
   ##
   ## .. code-block:: nim
   ##   block:
-  ##     let stmt = con.newStatement("select t1.id from thread as t1 where t1.id = $1")
-  ##     stmt.bindVal(1, userId)
-  ##     con.executeMaterialized(stmt)
+  ##     con.execute(Query("select t1.id from thread as t1 where t1.id = $1"),
+  ##       (userId,))
+  ##
+  ## so the prepared statement is reused when `con.statementCacheSize` is on.
   ##
   ## Returns `QResult[Materialized]`. For SELECT/INSERT…RETURNING use
   ## `res.chunks`; for INSERT/UPDATE/DELETE use `res.rowsChanged`.
