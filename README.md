@@ -70,7 +70,8 @@ south: 80.0
 - **Extend DuckDB in Nim:** scalar, aggregate, and table functions, casts,
   replacement scans, and `COPY` file formats.
 - **Query DSL:** SQL generated at compile time from Nim syntax.
-- **Query profiles:** DuckDB's profile of a query as a tree of Nim objects.
+- **Query profiles:** DuckDB's profile of a query as Nim objects, printable
+  one operator per line, with wall time, CPU time and rows per operator.
 - **Optional:** [Apache Arrow](#arrow) import and export, and
   [Arraymancer](#arraymancer) tensors as views.
 
@@ -333,6 +334,21 @@ The block commits when it finishes and rolls back if it raises:
 ```nim
 con.transaction:
   con.execute("INSERT INTO people VALUES (999, 'inside', true)")
+```
+
+### Profile a query
+
+`profileQuery` runs a query and returns DuckDB's profile; printing it shows
+one operator per line with its rows, time and details such as pushed-down
+filters (the profile readers need DuckDB 2.x):
+
+```nim
+let p = con.profileQuery("SELECT count(*) FROM 'events/*.parquet' WHERE kind = 'click'")
+echo p                        # QUERY latency=0.0305s cpu=0.5084s, then the operators
+echo p.cpuTime / p.latency    # threads the query kept busy
+for scan in p.find("TABLE_SCAN"):
+  echo scan.rows, " rows in ", scan.timing, " s"
+echo con.statementCacheStats  # hits, misses, evictions of the statement cache
 ```
 
 ## Extend DuckDB

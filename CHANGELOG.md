@@ -30,6 +30,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Query profiles you can read: `con.profileQuery(sql)` runs a query and
+  returns its profile, `echo profile` prints one line per operator (rows,
+  time, filters, row groups), and `operators`, `find`, `name`, `operatorType`,
+  `rows`, `timing`, `extraInfo`, `latency`, `cpuTime` and `queryMetrics` read it.
+  `cpuTime / latency` shows how many threads a query kept busy. They need
+  DuckDB 2.x: on DuckDB 1.x they return zeros (read `metrics` directly).
+- `withProfiling(con, metrics)` chooses the metrics DuckDB collects
+  (`tracked_metrics` patterns) and restores the earlier choice; `con.explain(sql)` returns a query's plan
+  without running it.
+- `con.statementCacheStats` reports the statement cache's hits, misses,
+  evictions, size and capacity; `resetStatementCacheStats` zeroes them.
 - `ColumnView.readCell(kt, i)`: reads one cell like `bindAs(kt)[i]` without
   copying the chunk reference, for per-cell reads in a loop (scalar kinds).
 - Cross-compilation for platforms DuckDB publishes no library for, starting
