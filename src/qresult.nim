@@ -305,10 +305,13 @@ proc nextChunk*(raw: duckdb_result): duckdb_data_chunk =
   ## Fetches the next chunk of `raw`, or nil at the end of the result. DuckDB
   ## also returns nil when the query fails while running, so the result's error
   ## is checked here: raises `OperationError` instead of ending early.
-  result = statsTimedValue(fetch, duckdb_fetch_chunk(raw))
-  if result != nil:
-    statsCount(chunks, 1)
-    statsCount(rowsFetched, duckdb_data_chunk_get_size(result).int)
+  when statsEnabled:
+    result = statsTimedValue(fetch, duckdb_fetch_chunk(raw))
+    if result != nil:
+      statsCount(chunks, 1)
+      statsCount(rowsFetched, duckdb_data_chunk_get_size(result).int)
+  else:
+    result = duckdb_fetch_chunk(raw)
   if result == nil:
     let msg = duckdb_result_error(raw.addr)
     if msg != nil and msg[0] != '\0':
