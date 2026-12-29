@@ -27,12 +27,21 @@ type
     sql: string
     stmt: Statement
 
+  StatementCacheStats* = object ## Counters of a connection's statement cache
+                                ## (see `statementCacheStats`).
+    hits*: int      ## Lookups that reused a kept prepared statement.
+    misses*: int    ## Lookups that had to prepare the statement (cache on).
+    evictions*: int ## Statements dropped to stay within the cache size.
+    size*: int      ## Statements kept right now.
+    capacity*: int  ## The cache size (`statementCacheSize`).
+
   ConnObj* = object ## Connection internals; kept exported for FFI accessors.
     handle: duckdbConnection
     db: SharedPtr[DbObj]      # keeps the database alive as long as this connection does
     stmtCache: seq[CachedStatement]
     stmtCacheCap: int
     detachedStmt: CachedStatement # statement possibly still behind a streaming result
+    stmtCacheStats: StatementCacheStats
 
   Connection* = object ## A live connection into a `Database`. Thread-safe but
                        ## serialized while a query runs; prefer one per thread.
@@ -78,7 +87,10 @@ proc takeCachedStatement*(con: Connection, sql: string): Statement =
     if cache[][i].sql == sql:
       result = move cache[][i].stmt
       cache[].delete(i)
+      inc con.p.stmtCacheStats.hits
       return
+  if con.p.stmtCacheCap > 0:
+    inc con.p.stmtCacheStats.misses
 
 proc putCachedStatement*(con: Connection, sql: string, stmt: var Statement) =
   ## Clears bindings and stores `stmt` for `sql`; destroys it when caching is
@@ -95,6 +107,7 @@ proc putCachedStatement*(con: Connection, sql: string, stmt: var Statement) =
       break
   while con.p.stmtCache.len >= con.p.stmtCacheCap:
     con.p.stmtCache.delete(0)
+    inc con.p.stmtCacheStats.evictions
   var entry = CachedStatement(sql: sql, stmt: move stmt)
   con.p.stmtCache.add(move entry)
 
@@ -148,8 +161,23 @@ proc `statementCacheSize=`*(con: Connection, n: int) =
   con.p.stmtCacheCap = n
   while con.p.stmtCache.len > n:
     con.p.stmtCache.delete(0)
+    inc con.p.stmtCacheStats.evictions
   if n == 0:
     clearStatementCache(con)
+
+proc statementCacheStats*(con: Connection): StatementCacheStats =
+  ## Hit, miss and eviction counts of this connection's statement cache since
+  ## it was created (or since `resetStatementCacheStats`), plus its current
+  ## size and capacity. Use it to check that a repeated parameterized query
+  ## reuses its plan, or whether `statementCacheSize` is too small (evictions
+  ## growing with misses). `clearStatementCache` does not count as evictions.
+  result = con.p.stmtCacheStats
+  result.size = con.p.stmtCache.len
+  result.capacity = con.p.stmtCacheCap
+
+proc resetStatementCacheStats*(con: Connection) =
+  ## Sets the hit, miss and eviction counts of `statementCacheStats` to zero.
+  con.p.stmtCacheStats = StatementCacheStats()
 
 # --- Accessors ----------------------------------------------------------------
 

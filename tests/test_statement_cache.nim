@@ -231,3 +231,40 @@ suite "Statement cache":
         check con.value(int64, "SELECT count(*) FROM close_t WHERE id > ?",
           (i.int64,)) == 10 - i
     # ASan/LSan validation catches leaked cached statements at exit.
+
+  test "statementCacheStats counts hits, misses and evictions":
+    let con = newDatabase().connect()
+    con.execute("CREATE TABLE stats_t (id BIGINT)")
+    con.execute("INSERT INTO stats_t SELECT range FROM range(10)")
+    con.resetStatementCacheStats()
+    const q1 = "SELECT count(*) FROM stats_t WHERE id > ?"
+    const q2 = "SELECT count(*) FROM stats_t WHERE id < ?"
+    for i in 0 ..< 3:
+      check con.value(int64, q1, (i.int64,)) == 9 - i
+    var s = con.statementCacheStats
+    check s.misses == 1
+    check s.hits == 2
+    check s.evictions == 0
+    check s.size == 1
+    check s.capacity == DefaultStatementCacheSize
+    con.statementCacheSize = 1
+    check con.value(int64, q2, (5'i64,)) == 5   # miss, evicts q1
+    check con.value(int64, q1, (5'i64,)) == 4   # miss again, evicts q2
+    s = con.statementCacheStats
+    check s.misses == 3
+    check s.hits == 2
+    check s.evictions == 2
+    check s.size == 1
+    check s.capacity == 1
+    con.resetStatementCacheStats()
+    s = con.statementCacheStats
+    check s.hits == 0 and s.misses == 0 and s.evictions == 0
+    check s.size == 1
+
+  test "statementCacheStats counts nothing while the cache is off":
+    let con = newDatabase().connect()
+    con.statementCacheSize = 0
+    for i in 0 ..< 3:
+      check con.value(int64, "SELECT ?::BIGINT + 1", (i.int64,)) == i + 1
+    let s = con.statementCacheStats
+    check s.hits == 0 and s.misses == 0 and s.size == 0 and s.capacity == 0
