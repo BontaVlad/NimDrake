@@ -3,7 +3,7 @@
 ##
 ## Under `--strings:sso` the nimble `uuid4` package does not compile: its
 ## `hexify` uses `fmt"{byte:02x}"`, which trips a Nim stdlib bug there
-## (strformat.nim: "expression 'result[idx]' is immutable, not 'var'"). With
+## (strformat.nim: ``expression 'result[idx]' is immutable, not 'var'``). With
 ## SSO a vendored copy, patched to format the hex digits with `toHex`, is
 ## used instead (`vendor/uuid4`, see its VENDORED.md); without SSO this is the
 ## nimble package. Under SSO import Uuid through NimDrake rather than
