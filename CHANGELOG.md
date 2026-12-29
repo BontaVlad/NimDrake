@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Typed fetch (`all`, `toSeq`, `toSeqInto`) decodes flat objects a column at
+  a time and no longer copies a column view per cell: about 1.6x fewer
+  instructions per row decoding TPC-H `customer`.
+- `items` over a fixed-width vector without a NULL mask reads the buffer
+  directly.
+
 ### Added
 
 - Cross-compilation for platforms DuckDB publishes no library for, starting

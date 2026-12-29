@@ -596,6 +596,19 @@ proc bindAs*(c: DataChunk, name: string, kt: static DuckType): Vector[kt] {.inli
 template rawData*[kt: static DuckType](v: Vector[kt]): untyped =
   ## `openArray` over a fixed-width vector's raw buffer (no per-row validity
   ## check or decode). Fixed-width means integer/float/boolean kinds.
+  ##
+  ## The fastest way to scan numeric columns: pass the views to a proc taking
+  ## `openArray` parameters, which the C compiler optimizes as a plain array
+  ## loop (several times faster than `v[i]` per element on a 600k-row sum).
+  ## The value of a NULL row is unspecified: use it only when `v.valid(i)`
+  ## holds, or when the column has no NULLs.
+  ##
+  ## .. code-block:: nim
+  ##   proc revenue(price, disc: openArray[float64]): float =
+  ##     for i in 0 ..< price.len: result += price[i] * (1.0 - disc[i])
+  ##   for chunk in con.execute(sql).chunks:
+  ##     total += revenue(chunk.bindAs(0, DuckType.Double).rawData,
+  ##                      chunk.bindAs(1, DuckType.Double).rawData)
   when kt in DuckPrimitiveKind or kt == DuckType.Boolean:
     toOpenArray(cast[ptr UncheckedArray[nimOf(kt)]](v.data), 0,
                 v.len - 1)
@@ -976,6 +989,28 @@ proc `[]`*[kt: static DuckType](v: Vector[kt], i: int): nimOf(kt) {.inline.} =
   ## Element access: zero-copy for primitive/temporal/hugeint/enum/interval kinds
   ## (returns value types constructed from the raw buffer); VARCHAR/BIT/BLOB
   ## allocate and copy per row unless `borrow` is used.
+  readAt[kt](addr v, i)
+
+proc readCell*(cv: ColumnView, kt: static DuckType, i: int): nimOf(kt) {.inline.} =
+  ## Reads row `i` of `cv` as `kt`, like `cv.bindAs(kt)[i]`, but through a
+  ## non-owning view: no `DataChunk` reference is copied, so a per-cell read
+  ## does no reference counting. `cv` keeps the chunk alive. Scalar kinds only.
+  static: doAssert kt notin DuckComplexKind, "readCell: scalar kinds only"
+  if cv.kind != kt:
+    raise newException(
+      ValueError,
+      "Vector kind mismatch: column is " & $cv.kind & ", requested " & $kt,
+    )
+  var v: Vector[kt]
+  v.data = cv.data
+  v.length = cv.length
+  v.validity = cv.validity
+  v.vec = cv.vec
+  when kt == DuckType.Decimal:
+    v.scale = cv.scale
+    v.width = cv.width
+  elif kt == DuckType.Enum:
+    v.enumWidth = cv.enumWidth
   readAt[kt](addr v, i)
 
 # ---------------------------------------------------------------------------
@@ -2051,9 +2086,19 @@ iterator items*[kt: static DuckType](v: Vector[kt]): nimOf(kt) =
   ##   `complex.toNimValue` which returns `NimValue(kind: nvNull)` for nulls.
   let n = v.length
   if v.validity.isNil:
-    # Fully-valid column: branchless fast path, no per-row validity load.
-    for i in 0 ..< n:
-      yield v[i]
+    # No NULL mask: read the buffer directly. `v[i]` would re-check bounds and
+    # validity per row, which the C compiler does not hoist out of the loop.
+    when kt in DuckPrimitiveKind:
+      let raw = cast[ptr UncheckedArray[nimOf(kt)]](v.data)
+      for i in 0 ..< n:
+        yield raw[i]
+    elif kt == DuckType.Boolean:
+      let raw = cast[ptr UncheckedArray[uint8]](v.data)
+      for i in 0 ..< n:
+        yield bool(raw[i])
+    else:
+      for i in 0 ..< n:
+        yield v[i]
   else:
     for i in 0 ..< n:
       if v.valid(i): yield v[i]

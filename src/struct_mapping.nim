@@ -376,21 +376,28 @@ proc decodeScalar[T](destination: var T, view: ColumnView, row: int) =
   when kind == DuckType.Invalid:
     {.error: "unsupported struct mapping field type " & $T.}
   else:
-    let values = view.bindAs(kind)
-    when T is int:
-      destination = int(values[row])
-    elif T is uint:
-      destination = uint(values[row])
+    # readCell reads through a non-owning view: no per-cell DataChunk
+    # reference copy (and so no reference counting) for every row and field.
+    when kind in DuckComplexKind:
+      let value = view.bindAs(kind)[row]
     else:
-      destination = values[row]
+      let value = view.readCell(kind, row)
+    when T is int:
+      destination = int(value)
+    elif T is uint:
+      destination = uint(value)
+    else:
+      destination = value
 
-proc requireCell[T](plan: DecodePlan, slot, row: int): ColumnView =
-  ## The bound view for node `slot`; raises `ValueError` when the cell is
-  ## NULL (never called for `Option` nodes, which accept NULL).
-  result = plan.slots[slot]
-  if not result.valid(row):
+proc requireCell[T](plan: DecodePlan, slot, row: int): lent ColumnView =
+  ## The bound view for node `slot`, borrowed from the plan (not copied: a
+  ## copy would count references to its chunk and logical type per cell);
+  ## raises `ValueError` when the cell is NULL (never called for `Option`
+  ## nodes, which accept NULL).
+  if not plan.slots[slot].valid(row):
     raise newException(ValueError,
       "NULL in non-optional field of type " & $T)
+  plan.slots[slot]
 
 proc convertMapScalar[T](raw: nimOf(fieldKind(T))): T {.inline.} =
   ## Converts a map key/value read from a `MapView` into the Nim field type
@@ -499,6 +506,69 @@ proc decodeAt[T](destination: var T, plan: DecodePlan, slot: int,
     decodeScalar(destination, requireCell[T](plan, slot, row), row)
     result = slot + 1
 
+proc decodeRow[T](plan: DecodePlan, row: int): T
+
+template flatField(F: typedesc): bool =
+  ## Whether a field of type `F` decodes as one scalar cell (the
+  ## `decodeScalar` branch of `decodeAt`).
+  not (F is Option) and not (F is Table) and not (F is OrderedTable) and
+    not (F is enum) and not (F is ZonedTime) and not (F is DateTime) and
+    not (F is tuple) and (F isnot seq or F is seq[byte]) and
+    (F isnot object or fieldKind(F) != DuckType.Invalid)
+
+proc flatObject[T](): bool {.compileTime.} =
+  ## Whether `T` is an object whose every field is one scalar cell, so it can
+  ## be decoded a column at a time.
+  when T is object:
+    result = fieldKind(T) == DuckType.Invalid
+    var probe: T
+    for _, field in fieldPairs(probe):
+      when not flatField(typeof(field)):
+        result = false
+  else:
+    result = false
+
+proc decodeColumnsInto[T](plan: DecodePlan, destination: var seq[T],
+                          base, n: int) =
+  ## Column-at-a-time decoding of a flat object `T` into
+  ## `destination[base ..< base + n]`: each column's kind and NULL mask are
+  ## checked once per chunk, then one loop per field fills that field of
+  ## every row (the raw buffer is read directly when there is no NULL mask).
+  var probe: T
+  var slot = 0
+  for name, pfield in fieldPairs(probe):
+    type F = typeof(pfield)
+    const kind = fieldKind(F)
+    let vec = plan.slots[slot].bindAs(kind)
+    if not plan.slots[slot].validity.isNil:
+      for r in 0 ..< n:
+        if not vec.valid(r):
+          raise newException(ValueError,
+            "NULL in non-optional field of type " & $F)
+    var r = base
+    for value in vec:
+      for fname, f in fieldPairs(destination[r]):
+        when fname == name:
+          when F is int:
+            f = int(value)
+          elif F is uint:
+            f = uint(value)
+          else:
+            f = value
+      inc r
+    inc slot
+
+proc decodeChunkInto[T](plan: DecodePlan, destination: var seq[T],
+                        base, n: int) =
+  ## Decodes `n` rows into `destination[base ..< base + n]`, a column at a
+  ## time for flat objects and a row at a time otherwise.
+  when flatObject[T]():
+    if not plan.rootStruct and not plan.hasMissing:
+      decodeColumnsInto(plan, destination, base, n)
+      return
+  for row in 0 ..< n:
+    destination[base + row] = decodeRow[T](plan, row)
+
 proc decodeRow[T](plan: DecodePlan, row: int): T =
   when T is object:
     if plan.rootStruct:
@@ -518,8 +588,7 @@ proc toSeqInto*[T: object | tuple](chunk: DataChunk,
   ## `T` may be an object or a tuple (matched positionally to the columns).
   let plan = rowPlan[T](chunk)
   destination.setLen(chunk.len)
-  for row in 0..<chunk.len:
-    destination[row] = decodeRow[T](plan, row)
+  decodeChunkInto(plan, destination, 0, chunk.len)
 
 proc toSeqInto*[T: object | tuple](resultSet: QResult[Materialized],
                                    destination: var seq[T]) =
@@ -531,9 +600,8 @@ proc toSeqInto*[T: object | tuple](resultSet: QResult[Materialized],
   var next = 0
   for chunk in resultSet.chunks:
     let plan = rowPlan[T](chunk)
-    for row in 0..<chunk.len:
-      destination[next] = decodeRow[T](plan, row)
-      inc next
+    decodeChunkInto(plan, destination, next, chunk.len)
+    inc next, chunk.len
 
 proc toSeqInto*[T: object | tuple](resultSet: sink QResult[Streaming],
                                    destination: var seq[T]) =
@@ -544,8 +612,7 @@ proc toSeqInto*[T: object | tuple](resultSet: sink QResult[Streaming],
     let base = destination.len
     let plan = rowPlan[T](chunk)
     destination.setLen(base + chunk.len)
-    for row in 0..<chunk.len:
-      destination[base + row] = decodeRow[T](plan, row)
+    decodeChunkInto(plan, destination, base, chunk.len)
 
 proc toSeqInto*[T: object | tuple](resultSet: var QResult[Streaming],
                                    destination: var seq[T]) =

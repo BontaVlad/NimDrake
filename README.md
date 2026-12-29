@@ -262,6 +262,26 @@ for chunk in result:
     echo squares[i]
 ```
 
+For numeric scans, `rawData` gives an `openArray` over the buffer. Passing
+those to a proc is the fastest loop (no per-row checks; a NULL row's value is
+unspecified, so check `valid(i)` if the column can hold NULLs):
+
+```nim
+proc revenue(price, disc: openArray[float64]): float =
+  for i in 0 ..< price.len: result += price[i] * (1.0 - disc[i])
+
+var total = 0.0
+for chunk in con.execute("SELECT price, discount FROM sales"):
+  total += revenue(chunk.bindAs(0, DuckType.Double).rawData,
+                   chunk.bindAs(1, DuckType.Double).rawData)
+```
+
+`con.execute` fetches the whole result before the loop starts; for large
+scans, `con.executeStreaming(statement)` hands over each chunk as DuckDB
+produces it, which keeps the data in cache. Likewise `con.all(T, sql)` builds
+the whole result as a `seq[T]`, while `for row in con.stream(T, sql)` decodes
+one chunk at a time.
+
 Nested columns have typed views too:
 
 ```nim
