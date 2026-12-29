@@ -27,9 +27,10 @@
 ## `toSeq` / `toSeqInto`, or iterate lazily with `rows`. DDL generation and
 ## named-type creation live in the `ddl` module.
 
-import std/[options, strutils, tables, times]
+import std/[options, strutils, tables, times, typetraits]
 
 import ./qresult
+import ./stats
 import ./types
 import ./field_pragmas
 import ./compatibility/decimal_compat
@@ -539,6 +540,38 @@ proc columnObject[T](): bool {.compileTime.} =
   else:
     result = false
 
+proc columnwiseBlocker*[T](): string {.compileTime.} =
+  ## Why `all`, `toSeq` and `toSeqInto` decode `T` a row at a time instead of
+  ## a column at a time, or "" when they decode it a column at a time. Names
+  ## the first field that prevents it, for example
+  ## ``field `tags: seq[string]` ``; a column at a time takes scalar, enum and
+  ## `DateTime` fields and `Option`s of them.
+  when T is tuple:
+    result = "tuples decode a row at a time"
+  elif T isnot object:
+    result = name(T) & " is not an object"
+  elif fieldKind(T) != DuckType.Invalid:
+    result = name(T) & " is read as one column value"
+  else:
+    var probe: T
+    for fieldName, field in fieldPairs(probe):
+      when not columnField[typeof(field)]():
+        if result.len == 0:
+          result = "field `" & fieldName & ": " & name(typeof(field)) & "`"
+
+template decodesColumnwise*(T: typedesc): bool =
+  ## Whether `all`, `one`, `toSeq` and `toSeqInto` decode `T` a column at a
+  ## time (the fast path) rather than a row at a time; `columnwiseBlocker`
+  ## says why not. Evaluated at compile time. Two cases decode a row at a time
+  ## regardless: the streaming iterators (`rows(T)`, `stream(T)`), and a
+  ## result whose only column is a STRUCT decoded into the whole object.
+  ## Build with `-d:nimdrakeDecodeHints` for a compiler hint on every type
+  ## fetched a row at a time.
+  ##
+  ## .. code-block:: nim
+  ##   static: doAssert decodesColumnwise(Customer), columnwiseBlocker[Customer]()
+  columnwiseBlocker[T]().len == 0
+
 proc rejectNulls(view: ColumnView, n: int, valueType: string) =
   ## Raises `ValueError` if any of the first `n` rows of `view` is NULL.
   if not view.validity.isNil:
@@ -669,6 +702,11 @@ proc decodeChunkInto[T](plan: DecodePlan, destination: var seq[T],
                         base, n: int) =
   ## Decodes `n` rows into `destination[base ..< base + n]`, a column at a
   ## time when `T` allows it (`columnObject`) and a row at a time otherwise.
+  when defined(nimdrakeDecodeHints):
+    const rowWiseReason = columnwiseBlocker[T]()
+    when rowWiseReason.len > 0:
+      {.hint: "nimdrake: " & name(T) & " decodes a row at a time: " &
+        rowWiseReason.}
   when columnObject[T]():
     if not plan.rootStruct:
       decodeColumnsInto(plan, destination, base, n)
@@ -695,7 +733,9 @@ proc toSeqInto*[T: object | tuple](chunk: DataChunk,
   ## `T` may be an object or a tuple (matched positionally to the columns).
   let plan = rowPlan[T](chunk)
   destination.setLen(chunk.len)
-  decodeChunkInto(plan, destination, 0, chunk.len)
+  statsTimed(decode):
+    decodeChunkInto(plan, destination, 0, chunk.len)
+  statsCount(rowsDecoded, chunk.len)
 
 proc toSeqInto*[T: object | tuple](resultSet: QResult[Materialized],
                                    destination: var seq[T]) =
@@ -707,7 +747,9 @@ proc toSeqInto*[T: object | tuple](resultSet: QResult[Materialized],
   var next = 0
   for chunk in resultSet.chunks:
     let plan = rowPlan[T](chunk)
-    decodeChunkInto(plan, destination, next, chunk.len)
+    statsTimed(decode):
+      decodeChunkInto(plan, destination, next, chunk.len)
+    statsCount(rowsDecoded, chunk.len)
     inc next, chunk.len
 
 proc toSeqInto*[T: object | tuple](resultSet: sink QResult[Streaming],
@@ -719,7 +761,9 @@ proc toSeqInto*[T: object | tuple](resultSet: sink QResult[Streaming],
     let base = destination.len
     let plan = rowPlan[T](chunk)
     destination.setLen(base + chunk.len)
-    decodeChunkInto(plan, destination, base, chunk.len)
+    statsTimed(decode):
+      decodeChunkInto(plan, destination, base, chunk.len)
+    statsCount(rowsDecoded, chunk.len)
 
 proc toSeqInto*[T: object | tuple](resultSet: var QResult[Streaming],
                                    destination: var seq[T]) =
@@ -756,7 +800,9 @@ iterator rows*[T: object | tuple](chunk: DataChunk, _: typedesc[T]): T =
   ## `T` may be an object or a tuple (matched positionally to the columns).
   let plan = rowPlan[T](chunk)
   for row in 0..<chunk.len:
-    yield decodeRow[T](plan, row)
+    let decoded = statsTimedValue(decode, decodeRow[T](plan, row))
+    statsCount(rowsDecoded, 1)
+    yield decoded
 
 iterator rows*[T: object | tuple](resultSet: QResult[Materialized],
                                   _: typedesc[T]): T =
@@ -765,7 +811,9 @@ iterator rows*[T: object | tuple](resultSet: QResult[Materialized],
   for chunk in resultSet.chunks:
     let plan = rowPlan[T](chunk)
     for row in 0..<chunk.len:
-      yield decodeRow[T](plan, row)
+      let decoded = statsTimedValue(decode, decodeRow[T](plan, row))
+      statsCount(rowsDecoded, 1)
+      yield decoded
 
 iterator rows*[T: object | tuple](resultSet: QResult[Streaming],
                                   _: typedesc[T]): T =
@@ -775,4 +823,6 @@ iterator rows*[T: object | tuple](resultSet: QResult[Streaming],
   for chunk in items(resultSet):
     let plan = rowPlan[T](chunk)
     for row in 0..<chunk.len:
-      yield decodeRow[T](plan, row)
+      let decoded = statsTimedValue(decode, decodeRow[T](plan, row))
+      statsCount(rowsDecoded, 1)
+      yield decoded

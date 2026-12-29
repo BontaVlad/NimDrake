@@ -28,7 +28,7 @@
 ##   `Appender` is a compile error.
 import std/[strformat, strutils, times, options, json, tables, macros]
 import /[ffi, types, database, qresult, codec, nested, catalog, exceptions, field_writers,
-    field_pragmas]
+    field_pragmas, stats]
 
 runnableExamples:
   import std/sequtils
@@ -130,7 +130,8 @@ proc newStatement*(con: Connection, query: Query): Statement =
   ## Raises `OperationError` if the SQL is invalid or uses an unsupported
   ## feature; nothing is executed until you call one of the `execute*` procs.
   result = Statement(nil)
-  let error = duckdbPrepare(con.rawHandle, string(query).cstring, result.addr)
+  let error = statsTimedValue(prepare,
+    duckdbPrepare(con.rawHandle, string(query).cstring, result.addr))
   if error:
     let errorMessage = duckdb_prepare_error(result)
     raise newException(OperationError, $errorMessage)
@@ -650,8 +651,9 @@ proc executeStreaming*[T: Values](
   ## case-insensitive; missing or unused fields raise `ValueError`).
   bindArguments(statement, args)
   var raw: duckdb_result
-  checkResult(duckdb_execute_prepared_streaming(statement, raw.addr),
-    raw, "execute prepared streaming")
+  statsTimed(execute):
+    checkResult(duckdb_execute_prepared_streaming(statement, raw.addr),
+      raw, "execute prepared streaming")
   if not duckdb_result_is_streaming(raw):
     duckdb_destroy_result(raw.addr)
     raise newException(OperationError,
@@ -672,8 +674,9 @@ proc executeStreaming*(con: Connection, statement: Statement): QResult[Streaming
   ## Executes a prepared statement, returning a streaming result.
   ## Raises if the query does not produce a streaming result.
   var raw: duckdb_result
-  checkResult(duckdb_execute_prepared_streaming(statement, raw.addr),
-    raw, "execute prepared streaming")
+  statsTimed(execute):
+    checkResult(duckdb_execute_prepared_streaming(statement, raw.addr),
+      raw, "execute prepared streaming")
   if not duckdb_result_is_streaming(raw):
     duckdb_destroy_result(raw.addr)
     raise newException(OperationError,
@@ -685,8 +688,9 @@ proc execute*(con: Connection, query: Query): QResult[Materialized] {.discardabl
   ## Executes a raw query, materializing results upfront.
   ## Use `executeStreaming(con, newStatement(con, query))` for streaming results.
   var raw: duckdb_result
-  checkResult(duckdb_query(con.rawHandle, string(query).cstring, raw.addr),
-    raw, "execute query")
+  statsTimed(execute):
+    checkResult(duckdb_query(con.rawHandle, string(query).cstring, raw.addr),
+      raw, "execute query")
   result = newQResult(QResult[Materialized], raw)
 
 proc execute*[T: Values](
@@ -702,8 +706,9 @@ proc executeStreaming*(pending: PendingQueryResult): QResult[Streaming] {.discar
   ## Executes a pending query result, returning a streaming result.
   ## The pending result must have been created with `newPendingStreamingResult`.
   var raw: duckdb_result
-  checkResult(duckdb_execute_pending(pending, raw.addr),
-    raw, "execute pending")
+  statsTimed(execute):
+    checkResult(duckdb_execute_pending(pending, raw.addr),
+      raw, "execute pending")
   if not duckdb_result_is_streaming(raw):
     duckdb_destroy_result(raw.addr)
     raise newException(OperationError,
@@ -720,8 +725,9 @@ proc executeMaterialized*(con: Connection, statement: Statement): QResult[Materi
   ## Use this for DML statements (INSERT, UPDATE, DELETE) and queries that
   ## do not produce a streaming result.
   var raw: duckdb_result
-  checkResult(duckdb_execute_prepared(statement, raw.addr),
-    raw, "executeMaterialized")
+  statsTimed(execute):
+    checkResult(duckdb_execute_prepared(statement, raw.addr),
+      raw, "executeMaterialized")
   result = newQResult(QResult[Materialized], raw)
 
 proc executeMaterialized*[T: Values](
@@ -734,8 +740,9 @@ proc executeMaterialized*[T: Values](
   ## case-insensitive; missing or unused fields raise `ValueError`).
   bindArguments(statement, args)
   var raw: duckdb_result
-  checkResult(duckdb_execute_prepared(statement, raw.addr),
-    raw, "executeMaterialized")
+  statsTimed(execute):
+    checkResult(duckdb_execute_prepared(statement, raw.addr),
+      raw, "executeMaterialized")
   result = newQResult(QResult[Materialized], raw)
 
 proc executeMaterialized*[T: Values](

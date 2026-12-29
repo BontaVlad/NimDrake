@@ -30,6 +30,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `-d:nimdrakeStats` times each phase of a query on the calling thread:
+  DuckDB preparing, executing and handing over result chunks, and NimDrake
+  decoding them in typed fetch. `fetchStats()` returns the times and counts
+  (statements, queries, chunks, rows), and `resetFetchStats()` zeroes them.
+  Without the define the hooks compile to nothing.
+- `decodesColumnwise(T)` says at compile time whether typed fetch decodes `T`
+  a column at a time, and `columnwiseBlocker[T]()` names the field that
+  stops it. `-d:nimdrakeDecodeHints` prints a compiler hint for every type
+  fetched a row at a time.
 - Query profiles you can read: `con.profileQuery(sql)` runs a query and
   returns its profile, `echo profile` prints one line per operator (rows,
   time, filters, row groups), and `operators`, `find`, `name`, `operatorType`,
