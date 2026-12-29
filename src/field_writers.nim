@@ -5,7 +5,7 @@
 
 import std/[enumutils, options, times, typetraits]
 import nint128
-import uuid4
+import ./compatibility/uuid4_compat
 import ./compatibility/decimal_compat
 import ./codec
 import ./qresult

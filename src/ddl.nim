@@ -19,7 +19,7 @@
 import std/[macros, options, strutils, tables, typetraits]
 
 import nint128
-import uuid4
+import ./compatibility/uuid4_compat
 
 import ./compatibility/decimal_compat
 import ./database
@@ -110,8 +110,12 @@ proc logicalTypeForImpl[T](_: typedesc[T], width, scale: static int,
   elif T is enum:
     let labels = enumLabels[T]()
     var labelPointers = newSeq[cstring](labels.len)
-    for index, label in labels:
-      labelPointers[index] = label.cstring
+    # Index `labels` instead of `for index, label in labels`: that loop copies
+    # each label into the loop variable, and under --strings:sso a short
+    # string's cstring then points into the variable, so every pointer reads
+    # the last label.
+    for index in 0 ..< labels.len:
+      labelPointers[index] = labels[index].cstring
     newLogicalType(duckdb_create_enum_type(
       addr labelPointers[0], labels.len.idx_t))
   elif T is object:

@@ -15,7 +15,7 @@
 
 import std/[macros, options, tables, times]
 import nint128
-import uuid4
+import ./compatibility/uuid4_compat
 import /[ffi, types, qresult, codec, ddl, field_writers]
 import /compatibility/decimal_compat
 
