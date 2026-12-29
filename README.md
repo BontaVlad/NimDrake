@@ -320,7 +320,7 @@ con.transaction:
 
 `profileQuery` runs a query and returns DuckDB's profile; printing it shows
 one operator per line with its rows, time and details such as pushed-down
-filters:
+filters (the profile readers need DuckDB 2.x):
 
 ```nim
 let p = con.profileQuery("SELECT count(*) FROM 'events/*.parquet' WHERE kind = 'click'")

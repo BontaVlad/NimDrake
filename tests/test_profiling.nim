@@ -76,6 +76,21 @@ suite "profiling":
       check p.hasMetrics
     check not con.hasProfiling
 
+proc duckdbMajor(): int =
+  ## Major version of the linked DuckDB library ("v2.0.1" -> 2).
+  parseInt(($duckdb_library_version()).strip(chars = {'v'}).split('.')[0])
+
+# The profile readers follow DuckDB 2.x's profile layout (and `tracked_metrics`);
+# on DuckDB 1.x they are documented to return zeros, so their tests are skipped.
+let readersSupported = duckdbMajor() >= 2
+
+template readerTest(name: string, body: untyped) =
+  test name:
+    if not readersSupported:
+      skip()
+    else:
+      body
+
 suite "profile readers":
   setup:
     let con = newDatabase().connect()
@@ -85,7 +100,7 @@ suite "profile readers":
     """)
   const joinSql = "SELECT count(*) FROM a JOIN b ON a.x = b.x WHERE a.x < 600"
 
-  test "operators: name, rows, timing and extra info":
+  readerTest "operators: name, rows, timing and extra info":
     let root = con.profileQuery(joinSql)
     check root.kind == pnkQuery
     let joins = root.find("HASH_JOIN")
@@ -107,7 +122,7 @@ suite "profile readers":
     check "HASH_JOIN" in names
     check countOperators(root) == names.len
 
-  test "operators depth starts at 0 and grows by at most 1":
+  readerTest "operators depth starts at 0 and grows by at most 1":
     let root = con.profileQuery(joinSql)
     var last = -1
     var first = true
@@ -118,13 +133,13 @@ suite "profile readers":
       check depth <= last + 1
       last = depth
 
-  test "latency, cpuTime and queryMetrics":
+  readerTest "latency, cpuTime and queryMetrics":
     let root = con.profileQuery(joinSql)
     check root.latency > 0.0
     check root.cpuTime > 0.0
     check root.queryMetrics.len > 0
 
-  test "$ renders the query line and one line per operator":
+  readerTest "$ renders the query line and one line per operator":
     let root = con.profileQuery(joinSql)
     let lines = ($root).splitLines
     check lines[0].startsWith("QUERY latency=")
@@ -132,13 +147,13 @@ suite "profile readers":
     check lines.len == 1 + countOperators(root)
     check lines.anyIt(it.strip.startsWith("HASH_JOIN rows=300 time="))
 
-  test "metric readers fall back to defaults":
+  readerTest "metric readers fall back to defaults":
     let root = con.profileQuery(joinSql)
     check root.metric("NO_SUCH_METRIC", "x") == "x"
     check root.metricFloat("NO_SUCH_METRIC", 1.5) == 1.5
     check root.metricInt("NO_SUCH_METRIC", 7) == 7
 
-  test "profileQuery restores profiling and metric settings":
+  readerTest "profileQuery restores profiling and metric settings":
     let selection = con.execute(
       "SELECT current_setting('tracked_metrics')::VARCHAR").scalar(
         DuckType.Varchar)
@@ -152,7 +167,7 @@ suite "profile readers":
         DuckType.Varchar) == selection
     check countOperators(con.profileQuery(joinSql)) > 0
 
-  test "explain returns the plan without running the query":
+  readerTest "explain returns the plan without running the query":
     let plan = con.explain(joinSql).toLowerAscii.replace("_", " ")
     check "hash join" in plan
     check not con.hasProfiling
