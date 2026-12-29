@@ -60,7 +60,7 @@ south: 80.0
 ## Features
 
 - **Queries:** materialized and streaming results, prepared statements, scripts,
-  transactions, and an optional statement cache.
+  transactions, and a per-connection statement cache (on by default).
 - **Fast reads:** typed views over DuckDB's own column buffers, without copying
   primitive columns.
 - **Nim types:** rows as objects or tuples, tables created from Nim types, and

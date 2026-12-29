@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The per-connection statement cache is on by default
+  (`DefaultStatementCacheSize`, 32 statements): repeating a parameterized
+  query (`con.all(T, sql, args)`, the `query` DSL) no longer re-prepares it,
+  about halving its cost. A kept plan can miss a replaced macro, a view
+  that reads no table, new files matching a glob, or `SET VARIABLE`; call
+  `clearStatementCache` after such a change, or set `statementCacheSize = 0`.
+- The `query` DSL runs SQL without parameters directly, and with parameters
+  through `execute(con, sql, args)`, so it uses the statement cache.
 - The DuckDB 1.5 release NimDrake installs by default and tests in CI is
   1.5.6 (was 1.5.4), the latest patch of the 1.5 line, which DuckDB supports
   until March 2027. `DUCKDB_VERSION=2.0.1` still selects DuckDB 2.0 LTS.

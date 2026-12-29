@@ -13,8 +13,14 @@ proc cachedConnection(): Connection =
   result.statementCacheSize = 32
 
 suite "Statement cache":
-  test "off by default, so replaced macros and views are always seen":
+  test "on by default":
     let con = newDatabase().connect()
+    check con.statementCacheSize == DefaultStatementCacheSize
+    check DefaultStatementCacheSize == 32
+
+  test "with the cache off, replaced macros and views are always seen":
+    let con = newDatabase().connect()
+    con.statementCacheSize = 0
     check con.statementCacheSize == 0
     con.execute("CREATE MACRO plus(x) AS x + 1")
     con.execute("CREATE VIEW v AS SELECT 1::BIGINT AS a")
