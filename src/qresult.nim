@@ -1044,32 +1044,45 @@ proc readCell*(cv: ColumnView, kt: static DuckType, i: int): nimOf(kt) {.inline.
 # ---------------------------------------------------------------------------
 
 proc utf8ValidAsciiFast(data: pointer, length: int): bool {.inline.} =
-  ## True when `data[0 ..< length]` is valid UTF-8. Pure ASCII is accepted by an
-  ## 8-byte-at-a-time high-bit mask — the same ASCII fast path as DuckDB's
+  ## True when `data[0 ..< length]` is valid UTF-8. Pure ASCII is accepted by a
+  ## high-bit mask over whole words — the same ASCII fast path as DuckDB's
   ## `Utf8Proc::Analyze` (`third_party/utf8proc/utf8proc_wrapper.cpp:74-96`,
   ## MIT license) — and any non-ASCII byte delegates the whole string to
   ## DuckDB's own `duckdb_valid_utf8_check`, so the result is exactly DuckDB's.
+  ## Tails and short strings use overlapping loads instead of a byte loop
+  ## (the byte loop was ~13% of `register(seq)` fill for <8-byte strings).
   let p = cast[ptr UncheckedArray[uint8]](data)
-  var i = 0
-  while i + 8 <= length:
-    var w: uint64
-    copyMem(cast[pointer](addr w), cast[pointer](addr p[i]), 8)
-    if (w and 0x8080808080808080'u64) != 0:
-      let err = duckdb_valid_utf8_check(cast[cstring](data), length.idx_t)
-      if err == nil:
-        return true
-      duckdb_destroy_error_data(addr err)
-      return false
-    i += 8
-  while i < length:
-    if (p[i] and 0x80'u8) != 0:
-      let err = duckdb_valid_utf8_check(cast[cstring](data), length.idx_t)
-      if err == nil:
-        return true
-      duckdb_destroy_error_data(addr err)
-      return false
-    inc i
-  true
+  var high: bool
+  if length >= 8:
+    var i = 0
+    var acc = 0'u64
+    while i + 8 <= length:
+      var w: uint64
+      copyMem(addr w, addr p[i], 8)
+      acc = acc or w
+      i += 8
+    if i < length:
+      var w: uint64
+      copyMem(addr w, addr p[length - 8], 8)   # overlaps bytes already seen
+      acc = acc or w
+    high = (acc and 0x8080808080808080'u64) != 0
+  elif length >= 4:
+    var a, b: uint32
+    copyMem(addr a, addr p[0], 4)
+    copyMem(addr b, addr p[length - 4], 4)     # together cover all 4..7 bytes
+    high = ((a or b) and 0x80808080'u32) != 0
+  elif length > 0:
+    # bytes 0, length div 2 and length-1 cover every byte of a 1..3 byte string
+    high = ((p[0] or p[length shr 1] or p[length - 1]) and 0x80'u8) != 0
+  else:
+    return true
+  if not high:
+    return true
+  let err = duckdb_valid_utf8_check(cast[cstring](data), length.idx_t)
+  if err == nil:
+    return true
+  duckdb_destroy_error_data(addr err)
+  false
 
 proc setValidatedString*[kt: static DuckType](
     v: var Vector[kt], i: int, data: pointer, length: int) {.inline.} =

@@ -263,6 +263,35 @@ test "register(seq) — UTF-8 validation: invalid becomes NULL, short and long":
   check con.execute(
     "SELECT s FROM strs WHERE id = 5").scalar(DuckType.Varchar) == ""
 
+test "register(seq) — UTF-8 check sees every byte, lengths 0..20":
+  # The ASCII fast path uses overlapping word loads for short strings and
+  # tails; an invalid byte at any position of any length must still be found.
+  type StrRow = object
+    id: int64
+    s: string
+  let con = newDatabase().connect()
+  var rows: seq[StrRow]
+  var expectNull = 0
+  var id = 0'i64
+  for length in 0 .. 20:
+    rows.add StrRow(id: id, s: 'a'.repeat(length)); inc id      # pure ASCII
+    for pos in 0 ..< length:
+      var bad = 'a'.repeat(length)
+      bad[pos] = '\xff'                                         # invalid byte
+      rows.add StrRow(id: id, s: bad); inc id; inc expectNull
+      if length >= 2 and pos + 1 < length:
+        var good = 'a'.repeat(length)
+        good[pos] = '\xc3'; good[pos + 1] = '\xa9'               # valid "é"
+        rows.add StrRow(id: id, s: good); inc id
+  con.register(rows, name = "utf8_grid")
+  check con.execute("SELECT count(*) FROM utf8_grid WHERE s IS NULL").scalar(
+    DuckType.BigInt) == expectNull
+  var nimNonNull = 0
+  for r in rows:
+    if '\xff' notin r.s: inc nimNonNull
+  check con.execute("SELECT count(*) FROM utf8_grid WHERE s IS NOT NULL").scalar(
+    DuckType.BigInt) == nimNonNull
+
 proc acceptsTableSource[S: TableSource](s: S) =
   discard s.columns
   discard s.cardinality
