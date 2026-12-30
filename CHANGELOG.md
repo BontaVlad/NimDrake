@@ -27,6 +27,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The DuckDB 1.5 release NimDrake installs by default and tests in CI is
   1.5.6 (was 1.5.4), the latest patch of the 1.5 line, which DuckDB supports
   until March 2027. `DUCKDB_VERSION=2.0.1` still selects DuckDB 2.0 LTS.
+- Faster hot paths, measured against the same work through the raw C API on
+  DuckDB main (NimDrake time before -> after): streaming rows 1.55x, nested
+  LIST/STRUCT decode 1.86x, table functions over Nim iterators 2.03x, UUID
+  columns 1.84x, `toCsv` 1.45x; `withProfiling` adds about 40% less time.
+- `register(seq)` stores its snapshot column by column in DuckDB's own
+  format (decimals as scaled integers, timestamps as microseconds, strings
+  checked once), so scanning the view is 4.8x faster and registering it 2x
+  faster. A value its column cannot hold (for example a decimal wider than
+  its `duckDecimal` width) now raises `ValueError` from `register` instead
+  of failing the query that reads the view.
+- `Vector[kt]`'s `[]`, `[]=` and `valid` are templates with an inline bounds
+  check (still raising `AssertionDefect`): a proc that can raise made Nim
+  test its error flag after every element. Code that took one of them as a
+  proc value needs a lambda.
 
 ### Added
 
@@ -58,6 +72,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs the test suite on a board over SSH.
 - `DecimalType` on 32-bit platforms, from a vendored copy of the `decimal`
   package patched for mpdecimal's 32-bit configuration.
+- `toJsonString(QResult[Materialized])` writes the same text as
+  `$toJson(...)` without building a `JsonNode` tree: 4.3x faster on 15k
+  TPC-H customers, faster than DuckDB's own `COPY ... (FORMAT JSON)`.
+- Low-level helpers for generated callbacks: `readValidUnchecked` and
+  `storeUnchecked` (no bounds or NULL checks; the caller guarantees both),
+  `readAtUnchecked`, `bufferVector` (a `Vector[kt]` over a plain buffer) and
+  `isValidUtf8` (DuckDB's VARCHAR rule).
 
 ### Fixed
 
@@ -76,6 +97,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `newStatement` read short SQL text from freed stack memory. `uuid4` is
   taken from a patched vendored copy there, since the package does not
   compile under SSO.
+- Cast functions and replacement scans no longer crash intermittently when
+  DuckDB calls them from several threads at once: their shared state was
+  reference-counted non-atomically on every call; it is now borrowed.
+- `DecimalType` values in scientific notation were encoded wrongly for
+  DECIMAL columns (`1e30` became 130): `toDuckDecimal` reads the decimal's
+  digits and exponent directly.
 
 ### Removed
 

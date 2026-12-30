@@ -21,7 +21,7 @@
 ##   exotic columns.
 ##
 
-import std/[times, math]
+import std/[times, math, endians]
 import std/importutils
 import nint128
 export nint128
@@ -64,10 +64,21 @@ proc requireInitialized*(dt: DateTime, context: string) {.inline.} =
   ## `DateTime` (for example a default-constructed `DateTime` or `Timestamp`
   ## field). `Timestamp` is a distinct `DateTime`, so pass `DateTime(val)` for
   ## it. Callers share this single `isInitialized` check across all write paths.
-  if not dt.isInitialized:
+  ##
+  ## Reads `monthZero` directly (`times.isInitialized` is not inlined across
+  ## modules, so it would be a call per value on the write paths).
+  privateAccess(DateTime)
+  if dt.monthZero == 0:
     raise newException(ValueError, context)
 
-proc utcDateTime(seconds: int64, nanosecond: NanosecondRange): DateTime {.inline.} =
+template utcDateTimeInto(dst: untyped, seconds: int64,
+                        nanosecond: NanosecondRange) =
+  ## Shared body of `utcDateTime` and `fillUtcDateTime`. A template, so that
+  ## `utcDateTime` assigns its own `result` directly: routing it through
+  ## `fillUtcDateTime(result)` made the C code destroy and zero the
+  ## destination a second time, which cost +26% on `type_timestamp`
+  ## (measured; a `rep stos` took 38.8% of `readAt[Timestamp]`).
+  ##
   ## Decodes `seconds` since the epoch plus `nanosecond` into a UTC `DateTime`,
   ## computing the civil fields directly instead of through `inZone`.
   ##
@@ -122,21 +133,30 @@ proc utcDateTime(seconds: int64, nanosecond: NanosecondRange): DateTime {.inline
       else: int(doy) + 59 + ord(leap)
 
     privateAccess(DateTime)
-    result = DateTime()
-    result.year = year
-    result.monthZero = month
-    result.monthdayZero = day
-    result.hour = hour
-    result.minute = minute
-    result.second = second
-    result.nanosecond = nanosecond
-    result.weekday = WeekDay(floorMod(epochDay + 3, 7'i64))
-    result.yearday = yearday
-    result.isDst = false
-    result.timezone = utc()
-    result.utcOffset = 0
+    dst = DateTime()
+    dst.year = year
+    dst.monthZero = month
+    dst.monthdayZero = day
+    dst.hour = hour
+    dst.minute = minute
+    dst.second = second
+    dst.nanosecond = nanosecond
+    dst.weekday = WeekDay(floorMod(epochDay + 3, 7'i64))
+    dst.yearday = yearday
+    dst.isDst = false
+    dst.timezone = utc()
+    dst.utcOffset = 0
   else:
-    initTime(seconds, nanosecond).utc
+    dst = initTime(seconds, nanosecond).utc
+
+proc fillUtcDateTime(dst: var DateTime, seconds: int64,
+                     nanosecond: NanosecondRange) {.inline.} =
+  ## Decodes into an existing `DateTime` (row decoders write fields in place).
+  utcDateTimeInto(dst, seconds, nanosecond)
+
+proc utcDateTime(seconds: int64, nanosecond: NanosecondRange): DateTime {.inline.} =
+  ## Decodes `seconds` since the epoch plus `nanosecond` into a UTC `DateTime`.
+  utcDateTimeInto(result, seconds, nanosecond)
 
 proc fromTimestamp*(val: int64): Timestamp {.inline.} =
   ## Decodes `val` microseconds since the Unix epoch into a `Timestamp`.
@@ -151,10 +171,44 @@ proc fromTimestamp*(val: duckdb_timestamp): Timestamp {.inline.} =
 proc toTimestamp*(val: Timestamp): duckdb_timestamp {.inline.} =
   ## Encodes a `Timestamp` as `duckdb_timestamp` microseconds since the epoch.
   ## Raises `ValueError` for an uninitialized `Timestamp`.
-  requireInitialized(DateTime(val),
-    "cannot convert an uninitialized DateTime/Timestamp value to a timestamp")
-  let t = val.toTime
-  duckdb_timestamp(micros: t.toUnix * 1_000_000 + (t.nanosecond div 1_000))
+  ##
+  ## Computes the epoch day directly from the `DateTime` fields with Howard
+  ## Hinnant's days-from-civil algorithm (the same one `std/times.toEpochDay`
+  ## uses, `lib/pure/times.nim:490`), skipping `toTime`'s `Time` construction.
+  # Read the DateTime fields through a pointer: `let dt = DateTime(val)` would
+  # copy the object (and its `timezone` ref field) on every value.
+  let p = cast[ptr DateTime](unsafeAddr val)
+  privateAccess(DateTime)
+  if p[].monthZero == 0:
+    raise newException(ValueError,
+      "cannot convert an uninitialized DateTime/Timestamp value to a timestamp")
+  doAssert p[].monthdayZero != 0, "Uninitialized datetime"
+  let m = p[].monthZero
+  let d = p[].monthdayZero
+  let origYear = p[].year
+  # Same valid-date check as `std/times.assertValidDate`; the leap test only
+  # matters in February.
+  const DaysInMonth = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  var maxDay = DaysInMonth[m - 1]
+  if m == 2 and origYear mod 4 == 0 and
+      (origYear mod 100 != 0 or origYear mod 400 == 0):
+    maxDay = 29
+  doAssert d <= maxDay, "not a valid date"
+  var y = origYear
+  if m <= 2:
+    dec y
+  let era = (if y >= 0: y else: y - 399) div 400
+  let yoe = y - era * 400 # 0 ..< 400, so the small divisions become shifts
+  # (153 * (m + (if m > 2: -3 else: 9)) + 2) div 5, for months 1..12
+  const MonthDaysBeforeMar = [306, 337, 0, 31, 61, 92, 122, 153, 184, 214,
+    245, 275]
+  let doy = MonthDaysBeforeMar[m - 1] + d - 1
+  let doe = yoe * 365 + (yoe shr 2) - ((yoe * 41) shr 12) + doy
+  let epochDay = int64(era) * 146097 + int64(doe) - 719468
+  let seconds = epochDay * 86_400 + int64(p[].hour) * 3600 +
+    int64(p[].minute) * 60 + int64(p[].second) + int64(p[].utcOffset)
+  duckdb_timestamp(
+    micros: seconds * 1_000_000 + int64(p[].nanosecond) div 1_000)
 
 # ---------------------------------------------------------------------------
 # DateTime / Date ↔ duckdb_date
@@ -288,6 +342,40 @@ proc fromDuckTimestampNs*(raw: int64): DateTime {.inline.} =
   let ns = floorMod(raw, 1_000_000_000)
   utcDateTime(s, NanosecondRange(ns))
 
+proc decodeDuckDateInto*(dst: var DateTime, kind: DuckType, data: pointer,
+    row: int) {.inline.} =
+  ## Decodes a DATE/TIMESTAMP cell directly into `dst`, avoiding the temporary
+  ## `DateTime` and `=sink` that a value-returning decode would need. The
+  ## caller validated `kind` against the planned column.
+  case kind
+  of DuckType.Date:
+    fillUtcDateTime(dst, cast[ptr UncheckedArray[int32]](data)[row].int64 * 86_400,
+      NanosecondRange(0))
+  of DuckType.Timestamp:
+    let raw = cast[ptr UncheckedArray[int64]](data)[row]
+    fillUtcDateTime(dst, floorDiv(raw, 1_000_000),
+      NanosecondRange(floorMod(raw, 1_000_000).int * 1_000))
+  of DuckType.TimestampS:
+    let raw = cast[ptr UncheckedArray[int64]](data)[row]
+    const maxEpochDay = high(int64) div 86_400
+    let epochDay = floorDiv(raw, 86_400)
+    if epochDay < -maxEpochDay or epochDay > maxEpochDay:
+      dst = default(DateTime)
+    else:
+      fillUtcDateTime(dst, raw, NanosecondRange(0))
+  of DuckType.TimestampMs:
+    let raw = cast[ptr UncheckedArray[int64]](data)[row]
+    let s = floorDiv(raw, 1_000)
+    let ms = floorMod(raw, 1_000)
+    fillUtcDateTime(dst, s, NanosecondRange(ms.int * 1_000_000))
+  of DuckType.TimestampNs:
+    let raw = cast[ptr UncheckedArray[int64]](data)[row]
+    let s = floorDiv(raw, 1_000_000_000)
+    let ns = floorMod(raw, 1_000_000_000)
+    fillUtcDateTime(dst, s, NanosecondRange(ns))
+  else:
+    dst = default(DateTime)
+
 proc fromDuckTimeTz*(raw: int64): ZonedTime {.inline.} =
   ## Decodes a DuckDB `TIME WITH TIME ZONE` into a `ZonedTime`, applying the
   ## embedded offset to recover the wall-clock time.
@@ -315,13 +403,18 @@ proc fromDuckUuid*(raw: duckdb_hugeint): Uuid {.inline.} =
   ## Decodes a DuckDB `UUID` (stored as a big-endian 128-bit int). DuckDB
   ## flips bit 63 of the upper half so `ORDER BY uuid` matches
   ## `ORDER BY uuid::varchar`; this undoes that flip.
-  var bytes: array[16, uint8]
+  ##
+  ## Builds the 16 bytes in place (big-endian halves) and casts them to
+  ## `Uuid` (`bytes: array[16, uint8]`, the only field) instead of calling
+  ## `uuid4.initUuid`: that out-of-line call went through a stack copy and
+  ## was ~70% of `con.all` decode time for a UUID column.
+  static: doAssert sizeof(Uuid) == 16
   let hi = cast[uint64](raw.upper) xor 0x8000_0000_0000_0000'u64
   let lo = raw.lower
-  for b in 0 .. 7:
-    bytes[b] = uint8((hi shr ((7 - b) * 8)) and 0xFF)
-    bytes[8 + b] = uint8((lo shr ((7 - b) * 8)) and 0xFF)
-  initUuid(bytes)
+  var words: array[2, uint64]
+  bigEndian64(addr words[0], unsafeAddr hi)
+  bigEndian64(addr words[1], unsafeAddr lo)
+  cast[Uuid](words)
 
 proc fromDuckEnum*(data: pointer, i: int, kt: DuckType): uint {.inline.} =
   ## Reads the `i`-th enum value from a raw column buffer `data`; the storage
@@ -463,43 +556,111 @@ proc toDuckUuid*(val: Uuid): duckdb_hugeint {.inline.} =
     lower: lo,
   )
 
+const
+  DecimalWordBase = block:
+    ## `10^MPD_RDIGITS`: the radix of one mpdecimal coefficient word
+    ## (10^19 on 64-bit targets, 10^9 on 32-bit).
+    var b = 1'u64
+    for _ in 0 ..< MPD_RDIGITS:
+      b *= 10'u64
+    b
+  Pow10u = [1'u64, 10'u64, 100'u64, 1_000'u64, 10_000'u64, 100_000'u64,
+    1_000_000'u64, 10_000_000'u64, 100_000_000'u64, 1_000_000_000'u64,
+    10_000_000_000'u64, 100_000_000_000'u64, 1_000_000_000_000'u64,
+    10_000_000_000_000'u64, 100_000_000_000_000'u64, 1_000_000_000_000_000'u64,
+    10_000_000_000_000_000'u64, 100_000_000_000_000_000'u64,
+    1_000_000_000_000_000_000'u64, 10_000_000_000_000_000_000'u64]
+  MaxWordForShift = block:
+    ## Largest `uint64` coefficient that `* 10^shift` does not overflow.
+    var a: array[20, uint64]
+    for i in 0 .. 19:
+      a[i] = high(uint64) div Pow10u[i]
+    a
+
+template decInt128(magnitude: uint64, negative: bool): Int128 =
+  ## Builds the signed 128-bit value directly (two's complement).
+  if negative:
+    if magnitude == 0: Int128(hi: 0'i64, lo: 0'u64)
+    else: Int128(hi: -1'i64, lo: 0'u64 - magnitude)
+  else:
+    Int128(hi: 0'i64, lo: magnitude)
+
+{.push checks: off.} # all indices/overflows below are bounded by construction
 proc toDuckDecimal*(val: DecimalType, width: int8, scale: int8): Int128 {.inline.} =
   ## Encodes a `DecimalType` as the unscaled `Int128` DuckDB stores for a
   ## `DECIMAL(width, scale)`. Non-finite values (`NaN`, `Inf`) encode as 0.
-  let s = $val
-  if s == "" or s == "NaN" or s == "Inf" or s == "-Inf":
+  ##
+  ## Reads mpdecimal's coefficient words directly (`mpd_t`: little-endian base
+  ## `10^MPD_RDIGITS` words at `data[0 ..< len]`, value `coeff * 10^exp`,
+  ## `flags` bit `MPD_NEG`/`MPD_SPECIAL`) instead of formatting to a decimal
+  ## string and parsing it back. Rounds to `scale` digits half-up on the
+  ## magnitude (first dropped digit >= 5), like the string path did.
+  if val.x.isNil:
     return zero(Int128)
-  var unscaled = ""
-  var seenDot = false
-  var fracDst = 0
-  var neg = false
-  var dropped = '\0'
-  for i in 0 ..< s.len:
-    case s[i]
-    of '-':
-      if i == 0: neg = true
-      else: discard
-    of '.':
-      seenDot = true
-    of '0' .. '9':
-      if not seenDot:
-        unscaled.add s[i]
-      elif fracDst < scale:
-        unscaled.add s[i]
-        inc fracDst
-      elif dropped == '\0':
-        dropped = s[i]
-    else: discard
-  while fracDst < scale:
-    unscaled.add '0'
-    inc fracDst
-  if unscaled.len == 0:
+  let x = val.x
+  if (x.flags and MPD_SPECIAL) != 0:
     return zero(Int128)
-  var r = zero(Int128)
-  for c in unscaled:
-    r = r * i128(10) + i128(ord(c) - ord('0'))
-  if dropped >= '5':
-    inc r
-  if neg:
-    r = -r
-  result = r
+  let n = int(x.len)
+  if n <= 0:
+    return zero(Int128)
+  let words = cast[ptr UncheckedArray[mpd_uint_t]](x.data)
+  let shift = int64(x.exp) + int64(scale)
+  let negative = (x.flags and MPD_NEG) != 0
+  # Fast path: a single coefficient word fits in uint64; keep the arithmetic
+  # 64-bit and build the Int128 once.
+  if n == 1:
+    let w0 = uint64(words[0])
+    if shift == 0:
+      return decInt128(w0, negative)
+    if shift > 0:
+      if shift <= 19 and w0 <= MaxWordForShift[shift]:
+        return decInt128(w0 * Pow10u[shift], negative)
+    else:
+      let k = -shift
+      if k <= 19:
+        var q = 0'u64
+        var dropped = 0'u64
+        if k == 19:
+          dropped = (w0 div 1_000_000_000_000_000_000'u64) mod 10
+        else:
+          q = w0 div Pow10u[k]
+          dropped = (w0 div Pow10u[k - 1]) mod 10
+        if dropped >= 5:
+          inc q
+        return decInt128(q, negative)
+  var mag = zero(Int128)
+  if shift >= 0:
+    mag = i128(uint64(words[n - 1]))
+    for i in countdown(n - 2, 0):
+      mag = mag * i128(DecimalWordBase) + i128(uint64(words[i]))
+    for _ in 0'u64 ..< uint64(shift):
+      mag = mag * i128(10)
+  else:
+    let k = uint64(-shift)
+    let w = int(k div uint64(MPD_RDIGITS))
+    let r = int(k mod uint64(MPD_RDIGITS))
+    if w < n:
+      var hi = zero(Int128)
+      if w + 1 < n:
+        hi = i128(uint64(words[n - 1]))
+        for i in countdown(n - 2, w + 1):
+          hi = hi * i128(DecimalWordBase) + i128(uint64(words[i]))
+      if r == 0:
+        mag = hi * i128(DecimalWordBase) + i128(uint64(words[w]))
+      else:
+        let p = Pow10u[r]
+        mag = hi * i128(DecimalWordBase div p) +
+          i128(uint64(words[w]) div p)
+    # The most significant dropped digit decides rounding.
+    var dropped = 0'u64
+    if r > 0:
+      if w < n:
+        dropped = (uint64(words[w]) div Pow10u[r - 1]) mod 10
+    elif w >= 1 and w - 1 < n:
+      dropped = (uint64(words[w - 1]) div Pow10u[MPD_RDIGITS - 1]) mod 10
+    if dropped >= 5:
+      mag = mag + one(Int128)
+  if negative:
+    mag = -mag
+  result = mag
+{.pop.}

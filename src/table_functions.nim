@@ -152,6 +152,8 @@ proc setBindData*[T: object](info: BindInfo, data: sink T) =
 
 proc setCardinality*(info: BindInfo, cardinality: int, isExact: bool) =
   ## Hints the planner about the result row count; `isExact` marks it precise.
+  # The only planner hint in the v1 C API; column statistics need the v2
+  # stats callback (DuckDB >= 2.1). Notes in table_scan.nim.
   duckdb_bind_set_cardinality(info.handle, cardinality.idx_t, isExact)
 
 proc setError*(info: BindInfo, msg: string) =
@@ -328,6 +330,7 @@ proc register*(con: Connection, fun: TableFunction) =
 # registerTableFunction macro — closure iterator → DuckDB table function
 # ---------------------------------------------------------------------------
 
+{.push warning[Deprecated]: off.}
 macro registerTableFunction*(con: typed, iterSym: typed,
     extraArgs: varargs[untyped]): untyped =
   ## Turns a `{.closure.}` iterator into a registered table function:
@@ -594,8 +597,15 @@ macro registerTableFunction*(con: typed, iterSym: typed,
     pragmas = nnkPragma.newTree(ident"cdecl")))
 
   # --- InitData type ---
+  # The stored closure iterator takes the original iterator's parameters;
+  # mainProc passes the bind-time arguments on every call. The wrapper below
+  # therefore captures no initProc locals (only its own parameters and the
+  # user iterator), so no per-call colonup indirection is needed to read them.
+  var iterFormal = nnkFormalParams.newTree(copyNimTree(retTypeNode))
+  for i, p in params:
+    iterFormal.add(newIdentDefs(ident("p" & $i), copyNimTree(p.typeNode)))
   let iterTy = nnkIteratorTy.newTree(
-    nnkFormalParams.newTree(retTypeNode),
+    iterFormal,
     nnkPragma.newTree(ident"closure"))
 
   result.add(nnkTypeSection.newTree(
@@ -624,28 +634,152 @@ macro registerTableFunction*(con: typed, iterSym: typed,
   initBody.add(newCall(bindSym"duckdb_init_set_max_threads", ident"info",
     nnkCall.newTree(ident"idx_t", newLit 1)))
 
-  var iterCallArgs = newSeq[NimNode]()
-  for p in params:
-    iterCallArgs.add(newDotExpr(ident"bindData", ident p.sym.strVal))
+  # ── One state machine per value, not two ──────────────────────────────
+  # Storing the user's closure iterator directly would avoid the adapter
+  # iterator entirely, but Nim 2.4 miscompiles converting a closure-iterator
+  # symbol to a value inside a nested proc (here initProc when registration
+  # happens in a proc/test template): it emits the raw state-machine pointer
+  # where a (proc, env) pair is expected. When the iterator body references
+  # only globals and its own locals, we instead clone that body into a local
+  # iterator defined right here and store that: one state machine, no adapter.
+  # Iterators that capture an enclosing routine's variables, or contain nested
+  # routines, keep the forwarding adapter.
+  var iterValueSym: NimNode
 
-  # A closure iterator call is not itself a first-class expression in Nim.
-  # Keep one small adapter that captures the bind parameters and re-yields the
-  # values into the stored closure iterator.
-  let wrapperSym = genSym(nskIterator, "wrapper")
-  let forBody = newStmtList(nnkYieldStmt.newTree(ident"val"))
-  let forStmt = nnkForStmt.newTree(
-    ident"val",
-    newCall(iterSym, iterCallArgs),
-    forBody)
-  let wrapperIter = nnkIteratorDef.newTree(
-    wrapperSym,
-    newEmptyNode(),
-    newEmptyNode(),
-    nnkFormalParams.newTree(retTypeNode),
-    nnkPragma.newTree(ident"closure"),
-    newEmptyNode(),
-    forStmt)
-  initBody.add(wrapperIter)
+  var declSyms: seq[NimNode] = @[]
+  var unsafeClone = false
+  proc isDecl(n: NimNode): bool =
+    for d in declSyms:
+      if d == n: return true
+    return false
+  proc collectDecls(n: NimNode, root: bool) =
+    case n.kind
+    of nnkIdentDefs:
+      for i in 0 ..< n.len - 2:
+        if n[i].kind == nnkSym: declSyms.add n[i]
+      collectDecls(n[^2], false)
+      collectDecls(n[^1], false)
+    of nnkVarTuple:
+      for i in 0 ..< n.len - 1:
+        if n[i].kind == nnkSym: declSyms.add n[i]
+      collectDecls(n[^1], false)
+    of nnkForStmt:
+      for i in 0 ..< n.len - 2:
+        if n[i].kind == nnkSym: declSyms.add n[i]
+      for i in n.len - 2 ..< n.len: collectDecls(n[i], false)
+    else:
+      if n.kind in RoutineNodes and not root:
+        unsafeClone = true
+      for ch in n: collectDecls(ch, false)
+  proc checkRefs(n: NimNode, root: bool) =
+    if unsafeClone: return
+    case n.kind
+    of nnkSym:
+      let k = n.symKind
+      if k in {nskVar, nskLet, nskParam, nskForVar, nskTemp, nskResult}:
+        if not isDecl(n) and k != nskResult:
+          let ow = n.owner
+          if ow != nil and ow.kind == nnkSym and
+             ow.symKind in {nskProc, nskFunc, nskMethod, nskIterator,
+                            nskConverter, nskMacro, nskTemplate}:
+            unsafeClone = true  # captured from an enclosing routine
+      elif k in {nskProc, nskFunc, nskMethod, nskIterator, nskConverter,
+                 nskMacro, nskTemplate}:
+        if not isDecl(n):
+          let ow = n.owner
+          if ow != nil and ow.kind == nnkSym and
+             ow.symKind in {nskProc, nskFunc, nskMethod, nskIterator,
+                            nskConverter, nskMacro, nskTemplate}:
+            unsafeClone = true  # references an enclosing routine
+    else:
+      if n.kind in RoutineNodes and not root:
+        unsafeClone = true
+      for ch in n: checkRefs(ch, false)
+
+  collectDecls(iterDef, true)
+  checkRefs(iterDef, true)
+
+  if not unsafeClone:
+    let cloneName = genSym(nskIterator, "iterClone")
+    var mapping: seq[(NimNode, NimNode)] = @[]
+    var counter = 0
+    proc mappedIdent(old: NimNode): NimNode =
+      for (o, nw) in mapping:
+        if o == old: return nw
+      inc counter
+      result = ident("nd" & $counter & "_" & old.strVal)
+      mapping.add((old, result))
+    for d in declSyms:
+      discard mappedIdent(d)
+    proc lookupIdent(n: NimNode): NimNode =
+      for (o, nw) in mapping:
+        if o == n: return nw
+      return nil
+    proc rebuild(n: NimNode): NimNode =
+      case n.kind
+      of nnkSym:
+        let m = lookupIdent(n)
+        if m != nil: return m
+        result = copyNimTree(n)
+      of nnkHiddenSubConv, nnkHiddenStdConv, nnkHiddenAddr, nnkHiddenDeref:
+        # Compiler-inserted conversion / address-of; sem re-inserts them once
+        # the renamed identifiers are typed again.
+        return rebuild(n[^1])
+      of nnkIdentDefs:
+        result = newTree(nnkIdentDefs)
+        for i in 0 ..< n.len:
+          if i < n.len - 2 and n[i].kind == nnkSym and lookupIdent(n[i]) != nil:
+            result.add lookupIdent(n[i])
+          else:
+            result.add rebuild(n[i])
+      of nnkForStmt:
+        result = newTree(nnkForStmt)
+        for i in 0 ..< n.len:
+          if i < n.len - 2 and n[i].kind == nnkSym and lookupIdent(n[i]) != nil:
+            result.add lookupIdent(n[i])
+          else:
+            result.add rebuild(n[i])
+      of nnkVarTuple:
+        result = newTree(nnkVarTuple)
+        for i in 0 ..< n.len:
+          if i < n.len - 1 and n[i].kind == nnkSym and lookupIdent(n[i]) != nil:
+            result.add lookupIdent(n[i])
+          else:
+            result.add rebuild(n[i])
+      else:
+        if n.len == 0: return copyNimTree(n)
+        result = newTree(n.kind)
+        for ch in n: result.add rebuild(ch)
+    let clonedIter = rebuild(iterDef)
+    clonedIter[0] = cloneName
+    initBody.add(clonedIter)
+    iterValueSym = cloneName
+  else:
+    # Adapter: takes the parameters and forwards them to the user iterator.
+    # It captures no initProc locals, so each call does not chase
+    # `colonup -> bindData -> field`.
+    let wrapperSym = genSym(nskIterator, "wrapper")
+    var wrapperFormal = nnkFormalParams.newTree(copyNimTree(retTypeNode))
+    var forCallArgs = newSeq[NimNode]()
+    for i, p in params:
+      let wparam = genSym(nskParam, "a" & $i)
+      wrapperFormal.add(newIdentDefs(wparam, copyNimTree(p.typeNode)))
+      forCallArgs.add(wparam)
+    let forVal = genSym(nskForVar, "val")
+    let forStmt = nnkForStmt.newTree(
+      forVal,
+      newCall(iterSym, forCallArgs),
+      newStmtList(nnkYieldStmt.newTree(forVal)))
+    let wrapperIter = nnkIteratorDef.newTree(
+      wrapperSym,
+      newEmptyNode(),
+      newEmptyNode(),
+      wrapperFormal,
+      nnkPragma.newTree(ident"closure"),
+      newEmptyNode(),
+      forStmt)
+    initBody.add(wrapperIter)
+    iterValueSym = wrapperSym
 
   let projectionCountSym = genSym(nskLet, "projectionCount")
   initBody.add(newLetStmt(projectionCountSym,
@@ -674,7 +808,7 @@ macro registerTableFunction*(con: typed, iterSym: typed,
   initBody.add(newVarStmt(ident"data",
     nnkObjConstr.newTree(
        initDataName,
-       nnkExprColonExpr.newTree(ident"iter", wrapperSym),
+       nnkExprColonExpr.newTree(ident"iter", iterValueSym),
        nnkExprColonExpr.newTree(ident"projectionPositions", ident"positions"))))
 
   initBody.add(newCall(bindSym"setInitData", initInfoArg,
@@ -714,6 +848,23 @@ macro registerTableFunction*(con: typed, iterSym: typed,
     nnkPragmaExpr.newTree(itSym, nnkPragma.newTree(ident"cursor")),
     newDotExpr(ident"initData", ident"iter")))
 
+  # Bind-time arguments are immutable for the whole scan: read them once per
+  # chunk, then pass them to the stored closure iterator on each call.
+  let bindDataSym = genSym(nskLet, "bindData")
+  mainBody.add(newLetStmt(bindDataSym,
+    nnkCast.newTree(bindDataName,
+      newCall(bindSym"duckdb_function_get_bind_data", ident"info"))))
+  var argSyms = newSeq[NimNode]()
+  for p in params:
+    let argSym = genSym(nskLet, "arg")
+    argSyms.add(argSym)
+    mainBody.add(newLetStmt(argSym,
+      newDotExpr(bindDataSym, ident p.sym.strVal)))
+
+  proc iterCall(): NimNode =
+    result = newCall(itSym)
+    for a in argSyms: result.add(a)
+
   let sizeSym = genSym(nskLet, "size")
   mainBody.add(newLetStmt(sizeSym,
     newCall(bindSym"int",
@@ -739,7 +890,7 @@ macro registerTableFunction*(con: typed, iterSym: typed,
       nnkInfix.newTree(ident"<", countSym, sizeSym),
       newStmtList())
     let loopBody = whle[1]
-    loopBody.add(newLetStmt(valSym, newCall(itSym)))
+    loopBody.add(newLetStmt(valSym, iterCall()))
     loopBody.add(nnkIfStmt.newTree(
       nnkElifBranch.newTree(
         newCall(bindSym"finished", itSym),
@@ -808,7 +959,7 @@ macro registerTableFunction*(con: typed, iterSym: typed,
       nnkInfix.newTree(ident"<", countSym, sizeSym), newStmtList())
     let directBody = whleDirect[1]
     let valSym = genSym(nskLet, "val")
-    directBody.add(newLetStmt(valSym, newCall(itSym)))
+    directBody.add(newLetStmt(valSym, iterCall()))
     directBody.add(nnkIfStmt.newTree(
       nnkElifBranch.newTree(
         newCall(bindSym"finished", itSym),
@@ -883,3 +1034,5 @@ macro registerTableFunction*(con: typed, iterSym: typed,
 
   regStmts.add(newCall(bindSym"register", con, tfName))
   result.add(regStmts)
+
+{.pop.}

@@ -523,3 +523,32 @@ test "T31: registerTableFunction with Time and DateTime bind params":
     gotSec = sv[0]
   check gotT == fromDuckTime(3_723_000_000'i64)
   check gotSec == expectedSec
+
+# ── Iterator body cloning fallback paths ──────────────────────────────────────
+test "T32: local iterator with no captured variables":
+  let conn = newDatabase().connect()
+  iterator localUpTo(n: int): int {.closure.} =
+    var i = 0
+    while i < n:
+      yield i
+      inc i
+  conn.registerTableFunction(localUpTo)
+  var vals: seq[int64]
+  for chunk in conn.execute("SELECT * FROM localUpTo(4)"):
+    let v = chunk.vector(0).bindAs DuckType.BigInt
+    for i in 0 ..< v.len: vals.add v[i]
+  check vals == @[0'i64, 1, 2, 3]
+
+iterator withNestedProc(n: int): int {.closure.} =
+  proc dbl(x: int): int = x * 2
+  for i in 0 ..< n:
+    yield dbl(i)
+
+test "T33: iterator with a nested proc in its body":
+  let conn = newDatabase().connect()
+  conn.registerTableFunction(withNestedProc)
+  var vals: seq[int64]
+  for chunk in conn.execute("SELECT * FROM withNestedProc(4)"):
+    let v = chunk.vector(0).bindAs DuckType.BigInt
+    for i in 0 ..< v.len: vals.add v[i]
+  check vals == @[0'i64, 2, 4, 6]
