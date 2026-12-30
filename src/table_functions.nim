@@ -928,8 +928,8 @@ macro registerTableFunction*(con: typed, iterSym: typed,
     # Projection positions are resolved once in init and retained in InitData.
     # Bind only vectors requested by DuckDB before consuming the iterator. This
     # avoids the old chunk-sized tuple buffer and its second traversal.
-    # The iterator still constructs the full tuple for each row. Profiling of
-    # bench_callbacks/table_projected attributes this dispatch to wrapper.
+    # The iterator still constructs the full tuple for each row; profiling a
+    # projected scan attributes this dispatch to the wrapper.
     var posSyms: seq[NimNode]
     var vecSyms: seq[NimNode]
     for i, col in outCols:

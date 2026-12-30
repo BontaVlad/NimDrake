@@ -433,8 +433,7 @@ proc buildScalarFunction(nameStr: string, callable: NimNode,
 
   # callArgs: p0[i], p1[i], … (or an Option binding per Option param)
   # Profiling hot path: an owning string argument decodes and allocates once
-  # per valid row. DuckStringRef keeps this generated callback zero-copy; see
-  # bench_callbacks/scalar_owning and scalar_borrowed.
+  # per valid row. DuckStringRef keeps this generated callback zero-copy.
   var callArgs: seq[NimNode]
   var optionLets: seq[NimNode]
   for j, pi in inputIdents:

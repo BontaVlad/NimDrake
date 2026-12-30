@@ -2125,8 +2125,8 @@ proc `[]`*[ktKey, ktVal: static DuckType](
     mv: MapView[ktKey, ktVal], i: int): OrderedTable[nimOf(ktKey), nimOf(ktVal)] =
   ## MAP row `i` as an `OrderedTable` (allocates per row); NULL rows yield an
   ## empty table. Use `borrowMap` for zero-copy row access.
-  # bench_map/owning_lookup confirms one table and owned key/value payloads per
-  # row. Use borrowMap for repeated scans and lookups.
+  # Builds one table and owned key/value payloads per row. Use borrowMap for
+  # repeated scans and lookups.
   if not mv.valid(i):
     return initOrderedTable[nimOf(ktKey), nimOf(ktVal)](0)
   let row = mv.borrowMap(i)
@@ -2185,8 +2185,7 @@ proc borrowList*[kt: static DuckType](
     lv: ptr ListView[kt], i: int): SliceView[kt] {.inline.} =
   ## Zero-copy view of LIST row `i` as a `SliceView` — no per-row allocation.
   ## NULL rows yield an empty slice.
-  # This is the allocation-free path measured by
-  # bench_data_paths/nested_borrowed. The returned view borrows lv[].child.
+  # Allocation-free: the returned view borrows lv[].child.
   doAssert i >= 0 and i < lv[].length, "ListView index out of bounds: " & $i
   result.vec = addr lv[].child
   # A NULL row's list entry is not guaranteed to be initialized; never let it
@@ -2360,7 +2359,7 @@ proc toSeq*[kt: static DuckType](v: Vector[kt]): seq[nimOf(kt)] =
 iterator itemsOpt*[kt: static DuckType](v: Vector[kt]): Option[nimOf(kt)] =
   ## Null-preserving `items`: yields `some(v)` for valid rows and `none` for
   ## NULL rows, at no per-row allocation cost for primitive kinds.
-  # bench_data_paths/nullable_items is the allocation-free nullable scan.
+  # The allocation-free nullable scan.
   let n = v.length
   if v.validity.isNil:
     for i in 0 ..< n:
