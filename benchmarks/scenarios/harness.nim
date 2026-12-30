@@ -18,6 +18,8 @@
 ## Command line:
 ##   (none)            run every case
 ##   --only <text>     run the cases whose name contains <text>
+##   --cases a,b,c     run only these cases (exact names, comma-separated;
+##                     an unknown name exits with an error)
 ##   --list            print the case names
 ##   --case <name> -n <N>   run one case N times without Criterion (profiling)
 ##   --out <file>      write the results as JSON (or $NIMDRAKE_BENCH_OUTPUT)
@@ -63,7 +65,7 @@ proc fmtTime(ns: float): string =
   else: &"{ns / 1e9:.2f} s"
 
 proc runCases*() =
-  var only, caseName, outPath: string
+  var only, caseName, casesArg, outPath: string
   var iterations = 1
   var list = false
   outPath = getEnv("NIMDRAKE_BENCH_OUTPUT", "")
@@ -72,6 +74,7 @@ proc runCases*() =
   while i < args.len:
     case args[i]
     of "--only": inc i; only = args[i]
+    of "--cases": inc i; casesArg = args[i]
     of "--case": inc i; caseName = args[i]
     of "-n": inc i; iterations = parseInt(args[i])
     of "--out": inc i; outPath = args[i]
@@ -82,6 +85,23 @@ proc runCases*() =
   if list:
     for c in cases: echo c.name
     quit(0)
+
+  var wanted: seq[string]
+  for raw in casesArg.split(','):
+    if casesArg.len == 0: break
+    let name = raw.strip
+    if name.len == 0:
+      quit("empty case name in --cases: " & casesArg)
+    if name notin wanted:
+      wanted.add name
+  for name in wanted:
+    var found = false
+    for c in cases:
+      if c.name == name:
+        found = true
+        break
+    if not found:
+      quit("unknown case in --cases: " & name)
 
   if caseName.len > 0:
     for c in cases:
@@ -95,6 +115,7 @@ proc runCases*() =
   let suiteStart = getMonoTime()
   for c in cases:
     if only.len > 0 and only notin c.name: continue
+    if wanted.len > 0 and c.name notin wanted: continue
     let cpu0 = cpuTime()
     let wall0 = getMonoTime()
     let st = bench(configFor(c.speed), c.name, c.body)
