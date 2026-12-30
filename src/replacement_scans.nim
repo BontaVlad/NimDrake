@@ -190,7 +190,7 @@ proc trampoline(info: duckdb_replacement_scan_info;
                 data: pointer) {.cdecl.} =
   registerForeignThread()
   if data != nil:
-    let rs = cast[ReplacementScan](data)
+    let rs {.cursor.} = cast[ReplacementScan](data)  # borrow: no refcount
     if rs[].callback != nil:
       try:
         rs[].callback(
