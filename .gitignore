@@ -43,3 +43,6 @@ src/include/*/
 nimble.develop
 nimble.paths
 nimbledeps
+
+# Python bytecode (benchmarks/scenarios/*.py)
+__pycache__/
