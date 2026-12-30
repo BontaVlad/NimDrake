@@ -533,8 +533,9 @@ template validAt*(v: untyped, i: untyped): bool =
   ## Checks validity without copying a Vector view.
   v.validity.isNil or validBit(v.validity, i)
 
-proc valid*[kt: static DuckType](v: Vector[kt], i: int): bool {.inline.} =
-  ## Whether row `i` is non-NULL.
+template valid*[kt: static DuckType](v: Vector[kt], i: int): bool =
+  ## Whether row `i` is non-NULL. A template so per-row loops get no
+  ## error-flag test after a call.
   validAt(v, i)
 
 proc setNullBit*(v: var ColumnView, i: int) {.inline.} =
@@ -960,12 +961,13 @@ proc `==`*(a, b: DuckStringRef): bool {.inline.} =
 # hot decimal columns use `borrowDecimal` to read the raw `(Int128, width,
 # scale)` triple without allocating.
 
-proc readAt*[kt: static DuckType](v: ptr Vector[kt], i: int): nimOf(kt) {.inline.} =
-  ## Element access: zero-copy for primitive/temporal/hugeint/enum/interval kinds
-  ## (returns value types built from the raw buffer); VARCHAR/BIT/BLOB allocate
-  ## and copy per row unless you use `borrow`. NULL rows yield
-  ## `default(nimOf(kt))` / empty string / empty blob.
-  doAssert i >= 0 and i < v[].length, "Vector index out of bounds: " & $i
+proc vectorIndexDefect(i, length: int) {.noinline, noreturn.} =
+  ## Cold failure path of the `[]`/`[]=` bounds checks, kept out of the caller's loop.
+  raise newException(AssertionDefect,
+    "Vector index out of bounds: " & $i & " (length " & $length & ")")
+
+proc readAtUnchecked*[kt: static DuckType](v: ptr Vector[kt], i: int): nimOf(kt) {.inline.} =
+  ## `readAt` without the bounds check; `i` must be in `0 ..< v[].length`.
   # DuckDB does not initialize the payload of NULL rows, for any kind: a
   # string_t cell holds a garbage pointer/length (wild read, crash under
   # ASan), and computed columns keep whatever the kernel wrote (e.g.
@@ -1030,11 +1032,40 @@ proc readAt*[kt: static DuckType](v: ptr Vector[kt], i: int): nimOf(kt) {.inline
     {.error: "Vector[" & $kt & "] does not support `[]`; use listChild/" &
             "structChild/mapEntriesChild/unionMemberChild descent procs".}
 
-proc `[]`*[kt: static DuckType](v: Vector[kt], i: int): nimOf(kt) {.inline.} =
+proc readAt*[kt: static DuckType](v: ptr Vector[kt], i: int): nimOf(kt) {.inline.} =
+  ## Element access: zero-copy for primitive/temporal/hugeint/enum/interval kinds
+  ## (returns value types built from the raw buffer); VARCHAR/BIT/BLOB allocate
+  ## and copy per row unless you use `borrow`. NULL rows yield
+  ## `default(nimOf(kt))` / empty string / empty blob. Out-of-range `i` raises
+  ## `AssertionDefect`.
+  if unlikely(cast[uint](i) >= cast[uint](v[].length)):
+    vectorIndexDefect(i, v[].length)
+  readAtUnchecked[kt](v, i)
+
+template `[]`*[kt: static DuckType](v: Vector[kt], i: int): untyped =
   ## Element access: zero-copy for primitive/temporal/hugeint/enum/interval kinds
   ## (returns value types constructed from the raw buffer); VARCHAR/BIT/BLOB
-  ## allocate and copy per row unless `borrow` is used.
-  readAt[kt](addr v, i)
+  ## allocate and copy per row unless `borrow` is used. NULL rows yield
+  ## `default`; out-of-range `i` raises `AssertionDefect`.
+  ##
+  ## A template, like `[]=`: a proc that can raise makes Nim test the error
+  ## flag after every call, which dominated per-row UDF/aggregate input reads.
+  ## The check is inline with a cold failure branch, and
+  ## primitive kinds read inline with the same NULL -> default select.
+  block:
+    let vIdx = i
+    when compiles(unsafeAddr(v)):
+      let vPtr = unsafeAddr(v)
+    else:
+      let vTmp = v
+      let vPtr = unsafeAddr(vTmp)
+    if unlikely(cast[uint](vIdx) >= cast[uint](vPtr[].length)):
+      vectorIndexDefect(vIdx, vPtr[].length)
+    when kt in DuckPrimitiveKind:
+      let raw = cast[ptr UncheckedArray[nimOf(kt)]](vPtr[].data)[vIdx]
+      if validAt(vPtr[], vIdx): raw else: default(nimOf(kt))
+    else:
+      readAtUnchecked[kt](vPtr, vIdx)
 
 proc readCell*(cv: ColumnView, kt: static DuckType, i: int): nimOf(kt) {.inline.} =
   ## Reads row `i` of `cv` as `kt`, like `cv.bindAs(kt)[i]`, but through a
@@ -1136,11 +1167,6 @@ proc setValidatedString*[kt: static DuckType](
         cast[cstring](data), length.idx_t)
   else:
     {.error: "setValidatedString only supports VARCHAR; got " & $kt.}
-
-proc vectorIndexDefect(i, length: int) {.noinline, noreturn.} =
-  ## Cold failure path of the `[]=` bounds check, kept out of the caller's loop.
-  raise newException(AssertionDefect,
-    "Vector index out of bounds: " & $i & " (length " & $length & ")")
 
 proc storeUncheckedImpl[kt: static DuckType](v: var Vector[kt], i: int, val: nimOf(kt)) {.inline.} =
   ## Non-primitive half of `storeUnchecked`; `i` must be in `0 ..< v.length`.
