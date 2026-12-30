@@ -42,6 +42,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   test its error flag after every element. Code that took one of them as a
   proc value needs a lambda.
 
+- Benchmarks: the scenario suite (`benchmarks/scenarios/sc_*.nim`) replaces
+  the Criterion `bench_*.nim` files. Each NimDrake case runs next to the same
+  work through the raw C API, plain SQL or a DuckDB built-in. `just benchmark`
+  runs it and ranks the cases by their ratio to that floor; new
+  `just benchmark-compare` and `just benchmark-ab` compare result
+  directories and A/B a git ref. `benchmark-arrow`, `benchmark-ffi` and
+  `benchmark-profile-suite` are gone. `PERFORMANCE.md` replaces
+  `BENCHMARKING.md`.
 ### Added
 
 - `-d:nimdrakeStats` times each phase of a query on the calling thread:
