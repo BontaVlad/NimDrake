@@ -346,6 +346,11 @@ template withProfiling*(con: Connection, body: untyped) =
   ## prints no profile), then restores the connection's previous profiling
   ## setting. Read the tree with `profile` inside the block. If `body` raises,
   ## the setting is still restored.
+  ##
+  ## On Nim 2.2.6 and older, a name declared in the block is also declared in
+  ## the enclosing scope (a compiler bug in resolving this overload against
+  ## the `metrics` one), so two blocks in one scope cannot declare the same
+  ## name.
   let profilingState = beginProfiling(con, [])
   try:
     body
