@@ -15,6 +15,7 @@ else:
   import ./vendor/decimal/decimal
   import ./vendor/decimal/decimal/decimal_lowlevel
 export decimal
+export decimal_lowlevel
 
 proc newDecimalFromInt*(raw: int64, scale: int8): DecimalType =
   ## Builds the DecimalType for the unscaled coefficient `raw` with `scale`

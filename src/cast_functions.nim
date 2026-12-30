@@ -95,7 +95,10 @@ proc castRun[sk, tk: static DuckType, A, B](
 proc castCallback[A, B](info: duckdb_function_info, count: idx_t,
                         input, output: duckdb_vector): bool {.cdecl.} =
   registerForeignThread()
-  let box = cast[CastBox[A, B]](duckdb_cast_function_get_extra_info(info))
+  # `cursor`: borrow, no refcount. DuckDB calls this from several worker
+  # threads at once; a counted copy did a non-atomic incRef/decRef (and
+  # `rememberCycle`) on the shared box per call and crashed.
+  let box {.cursor.} = cast[CastBox[A, B]](duckdb_cast_function_get_extra_info(info))
   const srcKt = scalarKind(A)
   const tgtKt = scalarKind(B)
   template go[sk, tk: static DuckType]() =

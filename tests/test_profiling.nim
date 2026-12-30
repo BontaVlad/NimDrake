@@ -1,5 +1,5 @@
 import unittest2
-import std/[sequtils, strutils, tables]
+import std/[os, sequtils, strutils, tables]
 import ../src/nimdrake
 
 proc operatorName(node: ProfileNode): string =
@@ -75,6 +75,25 @@ suite "profiling":
       let p = con.profile
       check p.hasMetrics
     check not con.hasProfiling
+
+  test "withProfiling restores every earlier profiling mode":
+    # currentSetting reads the mode through the C API; whatever it returns is
+    # what endProfiling restores, so each mode must survive a round trip.
+    let con = newDatabase().connect()
+    let outPath = getTempDir() / "nimdrake_profiling_restore.txt"
+    con.execute("SET profiling_output = '" & outPath & "';")
+    for mode in ["json", "query_tree", "query_tree_optimizer", "no_output"]:
+      con.execute("PRAGMA enable_profiling='" & mode & "';")
+      con.withProfiling:
+        con.execute("SELECT 42;")
+        check con.profile.hasMetrics
+      check con.execute("SELECT current_setting('enable_profiling')").scalar(
+        DuckType.Varchar) == mode
+    con.execute("PRAGMA disable_profiling;")
+    con.withProfiling:
+      con.execute("SELECT 43;")
+    check not con.hasProfiling
+    removeFile(outPath)
 
 proc duckdbMajor(): int =
   ## Major version of the linked DuckDB library ("v2.0.1" -> 2).
