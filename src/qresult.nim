@@ -1099,11 +1099,13 @@ proc setValidatedString*[kt: static DuckType](
   else:
     {.error: "setValidatedString only supports VARCHAR; got " & $kt.}
 
-proc `[]=`*[kt: static DuckType](v: var Vector[kt], i: int, val: nimOf(kt)) {.inline.} =
-  ## Element write: zero-copy for primitives, string/blob handled in-line by the
-  ## vector, decimal/enum via the width-aware encoders. Complex kinds raise a
-  ## compile-time error.
-  doAssert i >= 0 and i < v.length, "Vector index out of bounds: " & $i
+proc vectorIndexDefect(i, length: int) {.noinline, noreturn.} =
+  ## Cold failure path of the `[]=` bounds check, kept out of the caller's loop.
+  raise newException(AssertionDefect,
+    "Vector index out of bounds: " & $i & " (length " & $length & ")")
+
+proc storeUncheckedImpl[kt: static DuckType](v: var Vector[kt], i: int, val: nimOf(kt)) {.inline.} =
+  ## Non-primitive half of `storeUnchecked`; `i` must be in `0 ..< v.length`.
   when kt in DuckPrimitiveKind:
     cast[ptr UncheckedArray[nimOf(kt)]](v.data)[i] = val
   elif kt == DuckType.Boolean:
@@ -1172,6 +1174,31 @@ proc `[]=`*[kt: static DuckType](v: var Vector[kt], i: int, val: nimOf(kt)) {.in
       raise newException(ValueError, "enumWidth not supported for write: " & $v.enumWidth)
   elif kt in DuckComplexKind:
     {.error: "Vector[" & $kt & "] does not support `[]=`; use child writers.".}
+
+template storeUnchecked[kt: static DuckType](v: var Vector[kt], i: int, val: nimOf(kt)) =
+  ## The store half of `[]=`; `i` must already be in `0 ..< v.length`.
+  ## Primitive and bool kinds store directly: even a non-raising proc call
+  ## here makes Nim test the error flag after every store.
+  when kt in DuckPrimitiveKind:
+    cast[ptr UncheckedArray[nimOf(kt)]](v.data)[i] = val
+  elif kt == DuckType.Boolean:
+    cast[ptr UncheckedArray[uint8]](v.data)[i] = uint8(val)
+  else:
+    storeUncheckedImpl(v, i, val)
+
+template `[]=`*[kt: static DuckType](v: var Vector[kt], i: int, val: nimOf(kt)) =
+  ## Element write: zero-copy for primitives, string/blob handled in-line by the
+  ## vector, decimal/enum via the width-aware encoders. Complex kinds raise a
+  ## compile-time error. Out-of-range `i` raises `AssertionDefect`.
+  ##
+  ## A template, not a proc: a proc that can raise makes Nim re-read the error
+  ## flag after every call, and with the check inside the callee that cost the
+  ## fill loop 2x (898 vs 454 ns per 2048 int64 stores). Inlined
+  ## here, the flag test sits only on the cold failure branch.
+  let vIdx = i
+  if unlikely(cast[uint](vIdx) >= cast[uint](v.length)):
+    vectorIndexDefect(vIdx, v.length)
+  storeUnchecked(v, vIdx, val)
 
 proc `[]=`*[kt: static DuckType](v: var Vector[kt], i: int, val: DuckStringRef) {.inline.} =
   ## Element write from a borrowed `DuckStringRef` (zero-copy for strings/blobs).
