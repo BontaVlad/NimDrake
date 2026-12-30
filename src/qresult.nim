@@ -1042,6 +1042,16 @@ proc readAt*[kt: static DuckType](v: ptr Vector[kt], i: int): nimOf(kt) {.inline
     vectorIndexDefect(i, v[].length)
   readAtUnchecked[kt](v, i)
 
+template readValidUnchecked*[kt: static DuckType](v: Vector[kt], i: int): untyped =
+  ## Row `i` of `v` for generated callbacks that already know `i` is in
+  ## `0 ..< v.length` and the row is non-NULL: no bounds check and no NULL
+  ## select. The check's cold failure path made gcc reload the NULL mask and
+  ## the error flag per row in the scalar UDF loop.
+  when kt in DuckPrimitiveKind:
+    cast[ptr UncheckedArray[nimOf(kt)]](v.data)[i]
+  else:
+    readAtUnchecked[kt](unsafeAddr(v), i)
+
 template `[]`*[kt: static DuckType](v: Vector[kt], i: int): untyped =
   ## Element access: zero-copy for primitive/temporal/hugeint/enum/interval kinds
   ## (returns value types constructed from the raw buffer); VARCHAR/BIT/BLOB
@@ -1239,8 +1249,10 @@ proc storeUncheckedImpl[kt: static DuckType](v: var Vector[kt], i: int, val: nim
   elif kt in DuckComplexKind:
     {.error: "Vector[" & $kt & "] does not support `[]=`; use child writers.".}
 
-template storeUnchecked[kt: static DuckType](v: var Vector[kt], i: int, val: nimOf(kt)) =
-  ## The store half of `[]=`; `i` must already be in `0 ..< v.length`.
+template storeUnchecked*[kt: static DuckType](v: var Vector[kt], i: int, val: nimOf(kt)) =
+  ## The store half of `[]=` with no bounds check: `i` must already be in
+  ## `0 ..< v.length` (out of range is memory corruption, not an exception).
+  ## For generated callbacks whose loop proves the range.
   ## Primitive and bool kinds store directly: even a non-raising proc call
   ## here makes Nim test the error flag after every store.
   when kt in DuckPrimitiveKind:

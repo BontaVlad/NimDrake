@@ -468,7 +468,11 @@ proc buildScalarFunction(nameStr: string, callable: NimNode,
     elif p.borrowed:
       callArgs.add(newCall(newDotExpr(pi, ident"borrow"), iSym))
     else:
-      callArgs.add(vectorArg(p.unwrapped, idx))
+      # Plain params are in the NULL-skip check above and every vector has
+      # length `size`, so the read needs neither a bounds check nor the NULL
+      # select.
+      callArgs.add(vectorArg(p.unwrapped,
+        newCall(bindSym"readValidUnchecked", pi, iSym)))
   if hasVararg:
     callArgs.add(vaSym)
 
@@ -512,8 +516,7 @@ proc buildScalarFunction(nameStr: string, callable: NimNode,
   elif retIsOption:
     let resSym = genSym(nskLet, "res")
     tryBody.add(newLetStmt(resSym, newCall(callable, callArgs)))
-    let writeSome = nnkAsgn.newTree(
-      nnkBracketExpr.newTree(outVecSym, iSym),
+    let writeSome = newCall(bindSym"storeUnchecked", outVecSym, iSym,
       newCall(newDotExpr(resSym, bindSym"get")))
     let writeNull = newCall(newDotExpr(outVecSym, ident"setNull"), iSym)
     tryBody.add(nnkIfStmt.newTree(
@@ -522,8 +525,8 @@ proc buildScalarFunction(nameStr: string, callable: NimNode,
         newStmtList(writeSome)),
       nnkElse.newTree(newStmtList(writeNull))))
   else:
-    tryBody.add(nnkAsgn.newTree(
-      nnkBracketExpr.newTree(outVecSym, iSym),
+    # `i < size` and `outVec` has length `size`: no bounds check (P23).
+    tryBody.add(newCall(bindSym"storeUnchecked", outVecSym, iSym,
       newCall(callable, callArgs)))
 
   let excBody = newStmtList(
