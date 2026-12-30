@@ -77,9 +77,12 @@ jobs:
 
   bench:
     needs: changes
+    # `changes` is skipped outside pull requests, and a job whose `if` has no
+    # status function gets an implicit success(), which a skipped need fails.
     if: >-
-      github.event_name != 'pull_request' ||
-      needs.changes.outputs.run == 'true'
+      !cancelled() && needs.changes.result != 'failure' &&
+      (github.event_name != 'pull_request' ||
+       needs.changes.outputs.run == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -122,7 +125,9 @@ jobs:
               kind=nightly
               ;;
             workflow_dispatch)
-              base="$INPUT_BASE"
+              # A branch name may exist only as origin/<name> in this checkout.
+              base="$(git rev-parse --verify -q "$INPUT_BASE^{commit}" ||
+                git rev-parse --verify "origin/$INPUT_BASE^{commit}")"
               kind=dispatch
               ;;
           esac
