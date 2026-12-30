@@ -35,8 +35,10 @@ feature "tensor":
 
 # Dependencies - dev
 # Only used by tests, benchmarks, or wrapper regeneration (-d:useFuthark).
-# Activate with: nimble install --parser:declarative --features:dev
-# Code can gate on `when defined(features.nimdrake.dev)`.
+# Nimble installs them on its own when nimdrake is the root package, i.e. when
+# run in a checkout (`nimble install` here), and never for packages that
+# depend on nimdrake. It then also defines `features.nimdrake.dev`, so code
+# can gate on `when defined(features.nimdrake.dev)`.
 
 dev:
   requires "criterion >= 0.3.1 & < 1.0.0",
