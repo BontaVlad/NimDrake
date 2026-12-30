@@ -79,6 +79,11 @@ template seqFieldDuckType*(T: typedesc): static DuckType =
 
 proc writeScalarValue*[kt: static DuckType, F](
     w: var Vector[kt], row: int, val: F) {.inline.} =
+  ## Writes one non-`Option` object field value to `row` of `w`, converting
+  ## Nim-side types to the column's storage (`DateTime` -> TIMESTAMP, `int`
+  ## -> BIGINT, enums -> their ENUM position). Raises `ValueError` for an
+  ## uninitialized `DateTime`/`Timestamp`. Shared by the append path and the
+  ## `register(seq)` snapshot encoder.
   when kt == DuckType.Timestamp:
     when F is Timestamp:
       requireInitialized(DateTime(val),
