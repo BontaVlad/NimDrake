@@ -72,8 +72,10 @@ suite "profiling":
     con.execute("PRAGMA disable_profiling;")
     con.withProfiling:
       con.execute("SELECT 2;")
-      let p = con.profile
-      check p.hasMetrics
+      # Not `p` again: Nim 2.2.6 and older leak a block's declarations into
+      # the caller when resolving the withProfiling overloads.
+      let p2 = con.profile
+      check p2.hasMetrics
     check not con.hasProfiling
 
   test "withProfiling restores every earlier profiling mode":

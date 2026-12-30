@@ -310,7 +310,7 @@ jobs:
         run: |
           set -euo pipefail
           for t in test_database test_query test_struct_mapping test_scalar_functions \
-              test_ddl test_enum_gaps test_append_bulk; do
+              test_ddl test_enum_gaps test_append_bulk test_profiling; do
             nim c -r --hints:off "tests/$t.nim"
           done
 
