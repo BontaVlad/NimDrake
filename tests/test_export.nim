@@ -237,3 +237,75 @@ suite "toCsv":
     let empty = con.execute("SELECT 1 AS a WHERE false")
     check empty.toCsv() == "a\n"
     check empty.toCsv(header = false) == ""
+
+# Reference: the previous toCsv algorithm (per-cell strings), kept here so the
+# direct-write toCsv is checked byte for byte against it.
+proc refCsvField(field: string, sep: char): string =
+  var needsQuote = false
+  for ch in field:
+    if ch == sep or ch == '"' or ch == '\n' or ch == '\r':
+      needsQuote = true
+      break
+  if not needsQuote:
+    return field
+  result = "\""
+  for ch in field:
+    if ch == '"': result.add "\"\"" else: result.add ch
+  result.add '"'
+
+proc refCsvCell(cv: ColumnView, i: int): string =
+  if not cv.valid(i):
+    return ""
+  const scalarKinds = {DuckType.Boolean} + DuckIntegerKind + DuckFloatKind +
+    DuckStringKind + {DuckType.HugeInt, DuckType.UHugeInt, DuckType.Decimal,
+    DuckType.UUID, DuckType.Bignum, DuckType.Variant}
+  if cv.kind in scalarKinds:
+    result = renderCell(cv, i)
+  else:
+    try:
+      result = $cv.toNimValue(i)
+    except ValueError:
+      result = "<" & $cv.kind & ">"
+
+proc refToCsv(q: QResult[Materialized], header = true, sep = ','): string =
+  let ncols = q.columnCount
+  if ncols == 0:
+    return ""
+  if header:
+    for ci in 0 ..< ncols:
+      if ci > 0: result.add sep
+      result.add refCsvField(q.meta.columns[ci].name, sep)
+    result.add '\n'
+  for chunk in q:
+    for ri in 0 ..< chunk.len:
+      for ci in 0 ..< ncols:
+        if ci > 0: result.add sep
+        result.add refCsvField(refCsvCell(chunk.vector(ci), ri), sep)
+      result.add '\n'
+
+suite "toCsv direct writer":
+  test "byte-identical to the per-cell reference, all scalar kinds, 3 seps":
+    let con = newDatabase().connect()
+    let r = con.execute("""
+      SELECT i::BOOLEAN AS b, (i % 128 - 64)::TINYINT AS i8,
+             (i * 7 - 9000)::SMALLINT AS i16, (i * 100003 - 7)::INTEGER AS i32,
+             (i * 1000000007 - 3)::BIGINT AS i64, (i % 256)::UTINYINT AS u8,
+             (i * 3)::USMALLINT AS u16, (i * 70001)::UINTEGER AS u32,
+             (18446744073709551615 - i)::UBIGINT AS u64,
+             (i / 7)::FLOAT AS f32, (i / 3 - 100)::DOUBLE AS f64,
+             (i::HUGEINT * -123456789012345678) AS h,
+             (i * 12.5 - 3)::DECIMAL(9,2) AS d9, (i * -0.001)::DECIMAL(38,10) AS d38,
+             CASE i % 9
+               WHEN 0 THEN 'plain' WHEN 1 THEN 'has,comma' WHEN 2 THEN 'has;semi'
+               WHEN 3 THEN 'quote"inside"' WHEN 4 THEN 'line' || chr(10) || 'break'
+               WHEN 5 THEN 'cr' || chr(13) || 'x' WHEN 6 THEN 'ünïcødé ✓'
+               WHEN 7 THEN '' ELSE 'a.b.c' END AS s,
+             CASE WHEN i % 5 = 0 THEN NULL ELSE i END AS n,
+             CASE WHEN i % 4 = 0 THEN NULL ELSE 'v' || i END AS ns,
+             DATE '2024-01-01' + (i % 400)::INTEGER AS dt,
+             TIMESTAMP '2024-01-01 00:00:00' + to_seconds(i * 37) AS ts,
+             gen_random_uuid() IS NOT NULL AS ok, [i, i + 1] AS lst
+      FROM range(5000) t(i)""")
+    for sep in [',', ';', '\t', '.']:
+      check r.toCsv(sep = sep) == refToCsv(r, sep = sep)
+      check r.toCsv(header = false, sep = sep) == refToCsv(r, header = false, sep = sep)

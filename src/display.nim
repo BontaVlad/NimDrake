@@ -567,6 +567,76 @@ proc csvCell(cv: ColumnView, i: int): string =
     except ValueError:
       result = "<" & $cv.kind & ">"
 
+proc addCsvBytes(dst: var string, src: pointer, n: int, sep: char) =
+  ## Appends one field's bytes, quoted per RFC 4180 only when it contains the
+  ## separator, a quote or a line break (same rule as `csvField`), straight
+  ## into `dst`: no per-cell string.
+  if n <= 0:
+    return
+  let p = cast[ptr UncheckedArray[char]](src)
+  var needsQuote = false
+  for k in 0 ..< n:
+    let ch = p[k]
+    if ch == sep or ch == '"' or ch == '\n' or ch == '\r':
+      needsQuote = true
+      break
+  if not needsQuote:
+    appendRawBytes(dst, src, n)
+    return
+  dst.add '"'
+  var start = 0
+  for k in 0 ..< n:
+    if p[k] == '"':
+      appendRawBytes(dst, addr p[start], k + 1 - start)  # includes the quote
+      dst.add '"'                                       # doubled
+      start = k + 1
+  if n > start:
+    appendRawBytes(dst, addr p[start], n - start)
+  dst.add '"'
+
+proc writeCsvCell(dst: var string, cv: ColumnView, i: int, sep: char) =
+  ## Writes one CSV cell into `dst`, byte-identical to
+  ## `csvField(csvCell(cv, i), sep)`: integers, VARCHAR, DECIMAL and BOOLEAN
+  ## directly from the vector buffers; every other kind through `csvCell`.
+  ## The old path built two or three strings per cell and one per row; it was
+  ## ~40% of `toCsv` time.
+  if not cv.valid(i):
+    return
+  case cv.kind
+  of DuckType.Boolean:
+    dst.add(if cast[ptr UncheckedArray[uint8]](cv.data)[i] != 0: "true" else: "false")
+  of DuckType.TinyInt:
+    addJsonInt(dst, int64(cast[ptr UncheckedArray[int8]](cv.data)[i]))
+  of DuckType.SmallInt:
+    addJsonInt(dst, int64(cast[ptr UncheckedArray[int16]](cv.data)[i]))
+  of DuckType.Integer:
+    addJsonInt(dst, int64(cast[ptr UncheckedArray[int32]](cv.data)[i]))
+  of DuckType.BigInt:
+    addJsonInt(dst, cast[ptr UncheckedArray[int64]](cv.data)[i])
+  of DuckType.UTinyInt:
+    addJsonUInt(dst, uint64(cast[ptr UncheckedArray[uint8]](cv.data)[i]))
+  of DuckType.USmallInt:
+    addJsonUInt(dst, uint64(cast[ptr UncheckedArray[uint16]](cv.data)[i]))
+  of DuckType.UInteger:
+    addJsonUInt(dst, uint64(cast[ptr UncheckedArray[uint32]](cv.data)[i]))
+  of DuckType.UBigInt:
+    addJsonUInt(dst, cast[ptr UncheckedArray[uint64]](cv.data)[i])
+  of DuckType.Varchar:
+    let r = cv.bindAs(DuckType.Varchar).borrow(i)
+    addCsvBytes(dst, r.data, r.len, sep)
+  of DuckType.Decimal:
+    # digits, '-' and '.' only: never needs quoting (unless sep is one of them)
+    if sep in {'0'..'9', '-', '.'}:
+      let s = csvCell(cv, i)
+      dst.add csvField(s, sep)
+    else:
+      let raw = cv.bindAs(DuckType.Decimal).borrowDecimal(i)
+      appendDuckDecimal(dst, raw[0], raw[2])
+  else:
+    let s = csvCell(cv, i)
+    if s.len > 0:
+      addCsvBytes(dst, unsafeAddr s[0], s.len, sep)
+
 proc toCsv*(q: QResult[Materialized], header = true, sep = ','): string =
   ## Formats `q` as RFC 4180 CSV text with `sep` between columns and `\n`
   ## between records. Fields containing the separator, a double quote, or a
@@ -590,10 +660,8 @@ proc toCsv*(q: QResult[Materialized], header = true, sep = ','): string =
     for ci in 0 ..< ncols:
       cvs[ci] = chunk.vector(ci)
     for ri in 0 ..< chunk.len:
-      var line = newStringOfCap(64)
       for ci in 0 ..< ncols:
         if ci > 0:
-          line.add sep
-        line.add csvField(csvCell(cvs[ci], ri), sep)
-      result.add line
+          result.add sep
+        writeCsvCell(result, cvs[ci], ri, sep)
       result.add '\n'
