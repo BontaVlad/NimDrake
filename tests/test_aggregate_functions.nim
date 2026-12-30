@@ -1,7 +1,7 @@
 import std/options
 import std/strutils
 import unittest2
-import ../src/[database, query, types, qresult, exceptions, aggregate_functions]
+import ../src/[database, query, types, qresult, exceptions, aggregate_functions, display]
 
 # ── Shared state type ───────────────────────────────────────────────────────
 type WSum = object
@@ -264,3 +264,23 @@ test "T-int: native int and Option[int] args":
       "SELECT isum(i), isumopt(CASE WHEN i % 2 = 0 THEN i END) FROM range(5) t(i)"):
     check chunk.vector(0).bindAs(DuckType.BigInt)[0] == 10
     check chunk.vector(1).bindAs(DuckType.BigInt)[0] == 6
+
+# ── T-runs: run-batched update (plain-data state) ───────────────────────────
+test "T-runs: interleaved groups, NULL inputs, large input match builtin sum":
+  # GROUP BY i % 7 over unsorted input: consecutive rows usually belong to
+  # different groups, so the batched update sees runs of length 1 as well as
+  # long runs (ungrouped). NULLs every 5th row must be skipped inside a run.
+  let conn = newDatabase().connect()
+  conn.registerAggregate("wsum_runs", winit, wupd, wcomb, wfin)
+  let src = "(SELECT i, CASE WHEN i % 5 = 0 THEN NULL ELSE i END AS v " &
+    "FROM range(100000) t(i))"
+  let nim = $conn.execute("SELECT i % 7 AS g, wsum_runs(v, 3) AS s FROM " & src &
+    " GROUP BY g ORDER BY g")
+  let builtin = $conn.execute("SELECT i % 7 AS g, (sum(v) * 3)::BIGINT AS s FROM " &
+    src & " GROUP BY g ORDER BY g")
+  check nim == builtin
+  check $conn.execute("SELECT wsum_runs(v, 3) AS s FROM " & src) ==
+    $conn.execute("SELECT (sum(v) * 3)::BIGINT AS s FROM " & src)
+  # all-NULL input: no update call, state count stays 0 -> NULL
+  check $conn.execute("SELECT wsum_runs(NULL::BIGINT, 1) IS NULL AS n") ==
+    $conn.execute("SELECT true AS n")
