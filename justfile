@@ -162,6 +162,38 @@ benchmark-compare baseline candidate threshold="0":
 benchmark-ab file base rounds +cases:
     benchmarks/scenarios/ab.sh "{{file}}" "{{base}}" "{{rounds}}" "{{bench_out}}/ab" {{cases}}
 
+# CI benchmark gate, run locally the way the workflow does: compare `src/`
+# from `base` with the working tree over the light suite (ci_suite.txt),
+# building both trees with the same benchmark code and running them in
+# interleaved rounds. Any FAIL candidate is re-run for 10 confirmation rounds;
+# the table goes to stdout and <output>/summary.md. Report mode by default;
+# set BENCH_MODE=gate to exit 1 on a confirmed regression (and BENCH_SUITE to
+# use another suite file).
+# Example: `just benchmark-ci main 7`, `BENCH_MODE=gate just benchmark-ci main 7`.
+benchmark-ci base="main" rounds="7" output="nimcache/benchmarks/ci":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir=benchmarks/scenarios
+    out="{{output}}"
+    mode="${BENCH_MODE:-report}"
+    suite="${BENCH_SUITE:-$dir/ci_suite.txt}"
+    py=(python3 -B)
+    "$dir/ci.sh" "{{base}}" "{{rounds}}" "$out" "$suite"
+    rm -f "$out/confirm_suite.txt"
+    "${py[@]}" "$dir/ci_compare.py" "$out/runs" --suite "$suite" \
+        --summary "$out/summary.md" --confirm-out "$out/confirm_suite.txt" \
+        --mode "$mode"
+    candidates="$(grep -v '^[[:space:]]*#' "$out/confirm_suite.txt" |
+        grep -v '^[[:space:]]*$' || true)"
+    if [[ -n "$candidates" ]]; then
+        n="$(printf '%s\n' "$candidates" | wc -l | tr -d ' ')"
+        echo "==> $n FAIL candidate(s): confirmation run, 10 rounds"
+        "$dir/ci.sh" "{{base}}" 10 "$out/confirm" "$out/confirm_suite.txt"
+        "${py[@]}" "$dir/ci_compare.py" "$out/runs" --suite "$suite" \
+            --summary "$out/summary.md" --mode "$mode" \
+            --confirmed "$out/confirm/runs"
+    fi
+
 # Record one heaptrack profile of a scenario case run `iterations` times.
 # Example: `just benchmark-heaptrack benchmarks/scenarios/sc_fetch.nim all_customer_nim 100`.
 benchmark-heaptrack target case iterations="100":

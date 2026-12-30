@@ -1,0 +1,40 @@
+# CI benchmark gate suite, read by ci.sh and ci_compare.py.
+# One gated case per line: <sc_file> <case> <floor>
+#   sc_file  scenario file name without .nim (benchmarks/scenarios/<sc_file>.nim)
+#   case     NimDrake case
+#   floor    its comparison case in the same file (raw C API, plain SQL or
+#            DuckDB built-in)
+# Lines starting with # and blank lines are ignored.
+#
+# Note: the sc_export copy_csv_* / copy_json_* floors write to files on disk
+# (nimcache/scenario-files/ under their build tree) on every iteration, so
+# they also measure file writes, not just formatting.
+
+# Typed fetch
+sc_fetch all_customer_nim all_customer_raw
+sc_fetch type_str_short_nim type_str_short_raw
+sc_fetch type_uuid_nim type_uuid_raw
+sc_fetch type_decimal_nim type_decimal_raw
+
+# Streaming
+sc_stream stream_nim stream_raw
+
+# Nested
+sc_nested nested_nim nested_raw
+
+# Register and scan
+sc_register scan_seq_nim scan_table
+sc_register register_seq_nim append_raw
+sc_register scan_source_nim scan_range
+
+# UDFs and table functions
+sc_udf table_fn_nim table_fn_range
+sc_udf scalar_row_nim scalar_raw
+sc_udf agg_nim agg_builtin
+
+# Export
+sc_export tocsv_customer_nim copy_csv_customer
+sc_export tojsonstr_customer_nim copy_json_customer
+
+# Append
+sc_append append_iter_nim append_chunk_raw
