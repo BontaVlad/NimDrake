@@ -96,7 +96,7 @@ jobs:
       - name: Check benchmarks
         if: runner.os == 'Linux'
         run: |
-          find benchmarks -name 'bench_*.nim' -not -name '*arrow*' -print0 |
+          find benchmarks/scenarios -name 'sc_*.nim' -print0 |
             xargs -0 -P 4 -I {} sh -c \
               'nim check --hints:off --nimcache:"nimcache/check/$(basename "$1")" "$1"' _ {}
 

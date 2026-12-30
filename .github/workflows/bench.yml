@@ -1,0 +1,249 @@
+name: Benchmarks
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  schedule:
+    # Nightly A/A run (main against main): records noise and the
+    # false-failure rate, and keeps a history artifact.
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      base:
+        description: 'Git ref to compare against'
+        required: false
+        default: 'main'
+      rounds:
+        description: 'Interleaved rounds of the light suite'
+        required: false
+        default: '7'
+
+env:
+  # Report-only until about two weeks of nightly A/A runs and PR runs have
+  # shown the noise level per case; then switch to "gate" to fail PRs on
+  # confirmed regressions (except PRs labeled perf-regression-accepted).
+  BENCH_MODE: report
+
+jobs:
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether the benchmark gate should run
+        id: decide
+        env:
+          EVENT_ACTION: ${{ github.event.action }}
+          LABEL_NAME: ${{ github.event.label.name }}
+          HAS_PERF_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'perf') }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          run=false
+          if [[ "$EVENT_ACTION" == "labeled" ]]; then
+            # Label edits of any kind re-deliver the event; run only when the
+            # added label is the perf request.
+            if [[ "$LABEL_NAME" == "perf" ]]; then
+              run=true
+              echo "Added label: perf"
+            else
+              echo "Added label: $LABEL_NAME (not perf); skipping"
+            fi
+          elif [[ "$HAS_PERF_LABEL" == "true" ]]; then
+            run=true
+            echo "PR has the perf label"
+          else
+            # HEAD is the pull request's merge commit.
+            changed="$(git diff --name-only "$BASE_SHA...HEAD")"
+            echo "Changed files:"
+            printf '%s\n' "$changed"
+            if grep -qE '^(src|benchmarks)/' <<< "$changed"; then
+              run=true
+              echo "PR touches src/ or benchmarks/"
+            else
+              echo "PR touches neither src/ nor benchmarks/ and has no perf label; skipping"
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+  bench:
+    needs: changes
+    if: >-
+      github.event_name != 'pull_request' ||
+      needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+    concurrency:
+      group: bench-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    env:
+      NIMBLE_USE_SYSTEM_NIM: "1"
+      DUCKDB_VERSION: '2.0.1'
+      NIMDRAKE_TPCH_DB: ${{ github.workspace }}/nimcache/tpch-sf0.1-duckdb-2.0.1.duckdb
+      BENCH_OUT: nimcache/benchmarks/ci
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve base ref and run kind
+        id: refs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          INPUT_BASE: ${{ inputs.base }}
+          INPUT_ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -euo pipefail
+          rounds="$INPUT_ROUNDS"
+          case "$EVENT_NAME" in
+            pull_request)
+              # The default checkout is the PR's merge commit; compare its
+              # working tree against the PR's base commit.
+              base="$PR_BASE"
+              kind=pr
+              ;;
+            schedule)
+              # A/A run: main against itself, to measure runner noise and the
+              # false-failure rate of the gate.
+              base="$(git rev-parse HEAD)"
+              kind=nightly
+              ;;
+            workflow_dispatch)
+              base="$INPUT_BASE"
+              kind=dispatch
+              ;;
+          esac
+          [[ -n "$rounds" ]] || rounds=7
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "rounds=$rounds" >> "$GITHUB_OUTPUT"
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
+          echo "Base: $base, rounds: $rounds, kind: $kind"
+
+      - name: Install just
+        uses: extractions/setup-just@v4
+
+      # One DuckDB version only: absolute timings and the NimDrake/floor
+      # ratios differ between builds, and a 2.x TPC-H file cannot be read by
+      # DuckDB 1.5.x (storage version 69 vs <= 68).
+      - name: Install DuckDB
+        uses: ./.github/actions/install-duckdb
+        with:
+          version: 2.0.1
+
+      - name: Setup Nim
+        uses: ./.github/actions/setup-nim
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Restore TPC-H database
+        id: tpch
+        uses: actions/cache/restore@v6
+        with:
+          path: nimcache/tpch-sf0.1-duckdb-2.0.1.duckdb
+          key: tpch-sf0.1-duckdb-2.0.1
+
+      - name: Run benchmark rounds
+        env:
+          BASE: ${{ steps.refs.outputs.base }}
+          ROUNDS: ${{ steps.refs.outputs.rounds }}
+        run: |
+          set -euo pipefail
+          ./benchmarks/scenarios/ci.sh "$BASE" "$ROUNDS" "$BENCH_OUT"
+
+      - name: Save TPC-H database
+        if: ${{ !cancelled() && steps.tpch.outputs.cache-hit != 'true' && hashFiles('nimcache/tpch-sf0.1-duckdb-2.0.1.duckdb') != '' }}
+        uses: actions/cache/save@v6
+        with:
+          path: nimcache/tpch-sf0.1-duckdb-2.0.1.duckdb
+          key: tpch-sf0.1-duckdb-2.0.1
+
+      - name: Compare results
+        run: |
+          set -euo pipefail
+          python3 -B benchmarks/scenarios/ci_compare.py "$BENCH_OUT/runs" \
+            --summary "$BENCH_OUT/summary-first.md" \
+            --confirm-out "$BENCH_OUT/confirm_suite.txt" \
+            --mode "$BENCH_MODE"
+
+      - name: Confirmation run for FAIL candidates
+        env:
+          BASE: ${{ steps.refs.outputs.base }}
+        run: |
+          set -euo pipefail
+          candidates="$(grep -v '^[[:space:]]*#' "$BENCH_OUT/confirm_suite.txt" |
+            grep -v '^[[:space:]]*$' || true)"
+          if [[ -z "$candidates" ]]; then
+            echo "No FAIL candidates; skipping the confirmation run."
+            exit 0
+          fi
+          echo "Confirming:"
+          printf '%s\n' "$candidates"
+          ./benchmarks/scenarios/ci.sh "$BASE" 10 "$BENCH_OUT/confirm" \
+            "$BENCH_OUT/confirm_suite.txt"
+
+      - name: Final decision
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mode="$BENCH_MODE"
+          downgraded=0
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            # Read the labels at runtime, so re-running the job after adding
+            # the label also downgrades a failure to report.
+            labels="$(gh pr view "$PR_NUMBER" --json labels --jq '.labels[].name')"
+            if grep -qx 'perf-regression-accepted' <<< "$labels"; then
+              mode=report
+              downgraded=1
+              echo "Label perf-regression-accepted is set: running in report mode."
+            fi
+          fi
+          confirmed=()
+          if [[ -d "$BENCH_OUT/confirm/runs" ]]; then
+            confirmed=(--confirmed "$BENCH_OUT/confirm/runs")
+          fi
+          rc=0
+          python3 -B benchmarks/scenarios/ci_compare.py "$BENCH_OUT/runs" \
+            --summary "$BENCH_OUT/summary.md" --mode "$mode" "${confirmed[@]}" \
+            || rc=$?
+          if [[ -f "$BENCH_OUT/summary.md" ]]; then
+            if [[ "$downgraded" == 1 ]]; then
+              printf '\n> Failure downgraded to report: label `perf-regression-accepted` is set.\n' \
+                >> "$BENCH_OUT/summary.md"
+            fi
+            cat "$BENCH_OUT/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: benchmark-gate-${{ steps.refs.outputs.kind }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            nimcache/benchmarks/ci/runs
+            nimcache/benchmarks/ci/logs
+            nimcache/benchmarks/ci/summary.md
+            nimcache/benchmarks/ci/summary-first.md
+            nimcache/benchmarks/ci/skipped.txt
+            nimcache/benchmarks/ci/confirm_suite.txt
+            nimcache/benchmarks/ci/confirm/runs
+            nimcache/benchmarks/ci/confirm/skipped.txt
+            nimcache/benchmarks/ci/confirm/logs
+          retention-days: 30
+          if-no-files-found: ignore
