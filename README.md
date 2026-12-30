@@ -464,7 +464,7 @@ Other useful commands:
 
 Debug tests run with AddressSanitizer where the platform supports it. The cookbook
 needs PCRE1 on Linux (`libpcre3` on Ubuntu 24.04). The `justfile` documents more
-options, and [BENCHMARKING.md](BENCHMARKING.md) explains the benchmarks.
+options, and [PERFORMANCE.md](PERFORMANCE.md) explains benchmarking and profiling.
 
 ### Releasing
 
