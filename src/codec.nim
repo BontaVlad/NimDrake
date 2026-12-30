@@ -21,7 +21,7 @@
 ##   exotic columns.
 ##
 
-import std/[times, math]
+import std/[times, math, endians]
 import std/importutils
 import nint128
 export nint128
@@ -403,13 +403,18 @@ proc fromDuckUuid*(raw: duckdb_hugeint): Uuid {.inline.} =
   ## Decodes a DuckDB `UUID` (stored as a big-endian 128-bit int). DuckDB
   ## flips bit 63 of the upper half so `ORDER BY uuid` matches
   ## `ORDER BY uuid::varchar`; this undoes that flip.
-  var bytes: array[16, uint8]
+  ##
+  ## Builds the 16 bytes in place (big-endian halves) and casts them to
+  ## `Uuid` (`bytes: array[16, uint8]`, the only field) instead of calling
+  ## `uuid4.initUuid`: that out-of-line call went through a stack copy and
+  ## was ~70% of `con.all` decode time for a UUID column.
+  static: doAssert sizeof(Uuid) == 16
   let hi = cast[uint64](raw.upper) xor 0x8000_0000_0000_0000'u64
   let lo = raw.lower
-  for b in 0 .. 7:
-    bytes[b] = uint8((hi shr ((7 - b) * 8)) and 0xFF)
-    bytes[8 + b] = uint8((lo shr ((7 - b) * 8)) and 0xFF)
-  initUuid(bytes)
+  var words: array[2, uint64]
+  bigEndian64(addr words[0], unsafeAddr hi)
+  bigEndian64(addr words[1], unsafeAddr lo)
+  cast[Uuid](words)
 
 proc fromDuckEnum*(data: pointer, i: int, kt: DuckType): uint {.inline.} =
   ## Reads the `i`-th enum value from a raw column buffer `data`; the storage
