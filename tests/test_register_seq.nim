@@ -1,4 +1,5 @@
-import std/[options, strutils, tables, times]
+import std/[options, sequtils, strutils, tables, times]
+import nint128
 import unittest2
 import ../src/[nimdrake, seq_source]
 
@@ -291,6 +292,104 @@ test "register(seq) — UTF-8 check sees every byte, lengths 0..20":
     if '\xff' notin r.s: inc nimNonNull
   check con.execute("SELECT count(*) FROM utf8_grid WHERE s IS NOT NULL").scalar(
     DuckType.BigInt) == nimNonNull
+
+type
+  WideRow = object
+    ## One field per fixed-width kind the columnar snapshot encodes, plus
+    ## nullable variants and both string layouts.
+    id: int64
+    b: bool
+    i8: int8
+    i16: int16
+    i32: int32
+    u8: uint8
+    u16: uint16
+    u32: uint32
+    u64: uint64
+    f32: float32
+    f64: float64
+    h: Int128
+    uh: UInt128
+    uid: Uuid
+    ts: DateTime
+    d4 {.duckDecimal(4, 1).}: DecimalType
+    d9 {.duckDecimal(9, 3).}: DecimalType
+    d18 {.duckDecimal(18, 2).}: DecimalType
+    d38 {.duckDecimal(38, 10).}: DecimalType
+    color: Color
+    name: string
+    payload: seq[byte]
+    oi: Option[int32]
+    of64: Option[float64]
+    ots: Option[DateTime]
+    odec {.duckDecimal(15, 2).}: Option[DecimalType]
+    ocolor: Option[Color]
+    oname: Option[string]
+    opayload: Option[seq[byte]]
+
+proc wideRows(n: int): seq[WideRow] =
+  # NULL rows sit on chunk boundaries (2047/2048, 4095/4096) and every 7th row.
+  proc isNull(i: int): bool = i in [0, 2047, 2048, 4095, 4096] or i mod 7 == 3
+  for i in 0 ..< n:
+    let s = "row-" & $i & (if i mod 2 == 0: "" else: "-long-enough-to-not-inline")
+    result.add WideRow(
+      id: int64(i), b: i mod 3 == 0, i8: int8(i mod 128 - 64),
+      i16: int16(i - 2500), i32: int32(i * 1000 - 7), u8: uint8(i mod 256),
+      u16: uint16(i), u32: uint32(i) * 70_000, u64: uint64(i) * 1_000_000_007'u64,
+      f32: float32(i) / 4, f64: float64(i) / 8 - 1.0,
+      h: i128(int64(i) * -12345), uh: u128(uint64(i) * 98765),
+      uid: initUuid("00000000-0000-0000-0000-" & align($i, 12, '0')),
+      ts: dateTime(2000 + i mod 50, Month(1 + i mod 12), 1 + i mod 28,
+        i mod 24, i mod 60, i mod 60, (i mod 1000) * 1_000, zone = utc()),
+      d4: newDecimal($(i mod 999) & "." & $(i mod 10)),
+      d9: newDecimal($(i mod 999_999) & ".125"),
+      d18: newDecimal("-" & $(i * 31) & ".75"),
+      d38: newDecimal($(i * 7) & "123456789012345.0123456789"),
+      color: Color(i mod 3), name: s, payload: @[byte(i mod 256), 0, 255],
+      oi: (if isNull(i): none(int32) else: some(int32(i))),
+      of64: (if isNull(i): none(float64) else: some(float64(i) * 0.5)),
+      ots: (if isNull(i): none(DateTime) else:
+        some(dateTime(2024, mMar, 1 + i mod 28, zone = utc()))),
+      odec: (if isNull(i): none(DecimalType) else: some(newDecimal($i & ".05"))),
+      ocolor: (if isNull(i): none(Color) else: some(Color(i mod 3))),
+      oname: (if isNull(i): none(string) else: some(s & "!")),
+      opayload: (if isNull(i): none(seq[byte]) else: some(@[byte(i mod 7)])))
+
+test "register(seq) — every column kind round-trips across chunks and NULLs":
+  let con = newDatabase().connect()
+  let rows = wideRows(5000)
+  con.register(rows, name = "wide")
+  let back = con.all(WideRow, "SELECT * FROM wide ORDER BY id")
+  check back.len == rows.len
+  var mismatches = 0
+  for i in 0 ..< min(back.len, rows.len):
+    if back[i] != rows[i]:
+      inc mismatches
+      if mismatches <= 3:
+        checkpoint "row " & $i & " differs:\n  got  " & $back[i] & "\n  want " & $rows[i]
+  check mismatches == 0
+  # NULL placement is checked by SQL too, independent of the Nim decoder.
+  check con.execute("SELECT count(*) FROM wide WHERE oi IS NULL").scalar(
+    DuckType.BigInt) == rows.countIt(it.oi.isNone)
+  check con.execute("SELECT count(*) FROM wide WHERE oname IS NULL AND " &
+    "opayload IS NULL AND odec IS NULL AND ots IS NULL").scalar(
+    DuckType.BigInt) == rows.countIt(it.oname.isNone)
+
+test "register(seq) — projected and reordered columns after the snapshot":
+  let con = newDatabase().connect()
+  let rows = wideRows(3000)
+  con.register(rows, name = "wide_p")
+  # Only three columns, in a different order than declared, filtered.
+  check con.execute("SELECT count(*) FROM (SELECT oname, d18, id FROM wide_p " &
+    "WHERE id IN (2046, 2047, 2048, 2999))").scalar(DuckType.BigInt) == 4
+  check con.execute("SELECT oname IS NULL FROM wide_p WHERE id = 2047").scalar(
+    DuckType.Boolean)
+  check con.execute("SELECT oname FROM wide_p WHERE id = 2046").scalar(
+    DuckType.Varchar) == "row-2046!"
+  check con.execute("SELECT d18::VARCHAR FROM wide_p WHERE id = 2048").scalar(
+    DuckType.Varchar) == "-63488.75"
+  check con.execute("SELECT oname FROM wide_p WHERE id = 2997").scalar(
+    DuckType.Varchar) == "row-2997-long-enough-to-not-inline!"
 
 proc acceptsTableSource[S: TableSource](s: S) =
   discard s.columns

@@ -19,8 +19,9 @@
 ## integer, so DuckDB uses a perfect-hash GROUP BY without needing column
 ## statistics, which a table source cannot supply through the v1 C API (see
 ## table_scan.nim). Measured on 300k TPC-H lineitems grouped by `shipmode`:
-## 6.12 ms as `string`, 3.99 ms as `enum`. Trade-off: the
-## column's SQL type is ENUM, not VARCHAR.
+## 3.84 ms as `string`, 1.27 ms as `enum` (a native table: 3.56 ms VARCHAR,
+## 1.22 ms ENUM). Trade-off: the column's SQL type is
+## ENUM, not VARCHAR.
 
 import std/[macros, options, tables, times]
 import nint128
@@ -51,9 +52,32 @@ proc checkSeqField[F](name: static string) =
         "or a custom TableSource.".}
 
 type
+  SeqColumnLayout = enum
+    sclFixed    ## dense buffer in DuckDB's in-memory format, copied per chunk
+    sclVarchar  ## UTF-8-checked strings (checked once, at registration)
+    sclBytes    ## BLOB bytes
+
+  SeqColumn = object
+    ## One field of the snapshot, stored column-wise in DuckDB's format.
+    layout: SeqColumnLayout
+    elemSize: int             ## bytes per row (sclFixed)
+    fixed: seq[byte]          ## rowCount * elemSize bytes (sclFixed)
+    strs: seq[string]         ## one value per row (sclVarchar, sclBytes)
+    hasNulls: bool
+    valid: seq[bool]          ## per row, allocated only when hasNulls
+
   SeqSource*[T: object] = ref object ## A snapshot-backed `TableSource` over a
     ## `seq[T]`. Create one with `toSeqSource`.
-    data: seq[T]
+    ##
+    ## The snapshot is columnar and pre-converted: each field is encoded once,
+    ## at `toSeqSource`, into DuckDB's in-memory format (decimals as scaled
+    ## integers, `DateTime` as microseconds, enums as their storage integer,
+    ## strings UTF-8-checked). A scan then copies dense column buffers instead
+    ## of reading one field from every object and converting it per query
+    ## (strided object reads cost 4x a dense column, and the
+    ## per-scan `DecimalType`/`DateTime` conversion was most of the rest).
+    rowCount: int
+    cols: seq[SeqColumn]
 
   RangeFillFn* = proc(chunk: duckdb_data_chunk, first, last: int): int {.closure, gcsafe.} ## Writes
     ## rows `first ..< last` of a source into `chunk` (starting at chunk row 0)
@@ -72,18 +96,107 @@ proc validateSeqFieldValue[F](val: F) {.inline.} =
     requireInitialized(val,
       "register(seq): cannot scan an uninitialized DateTime field value")
 
+
+proc fixedElemSize(kt: DuckType, lt: LogicalType): int =
+  ## Bytes per value of a fixed-width kind in a DuckDB vector.
+  case kt
+  of DuckType.Boolean, DuckType.TinyInt, DuckType.UTinyInt: 1
+  of DuckType.SmallInt, DuckType.USmallInt: 2
+  of DuckType.Integer, DuckType.UInteger, DuckType.Float, DuckType.Date: 4
+  of DuckType.BigInt, DuckType.UBigInt, DuckType.Double, DuckType.Timestamp,
+      DuckType.TimestampS, DuckType.TimestampMs, DuckType.TimestampNs,
+      DuckType.TimestampTz, DuckType.TimestampTzNs, DuckType.Time,
+      DuckType.TimeNs, DuckType.TimeTz: 8
+  of DuckType.Interval, DuckType.HugeInt, DuckType.UHugeInt, DuckType.UUID: 16
+  of DuckType.Decimal:
+    let width = int(duckdb_decimal_width(lt.handle))
+    if width <= 4: 2 elif width <= 9: 4 elif width <= 18: 8 else: 16
+  of DuckType.Enum:
+    case cast[DuckType](duckdb_enum_internal_type(lt.handle))
+    of DuckType.UTinyInt: 1
+    of DuckType.USmallInt: 2
+    else: 4
+  else:
+    raise newException(ValueError,
+      "register(seq): no fixed-width layout for column type " & $kt)
+
+proc markNull(col: var SeqColumn, row: int, rowCount: int) {.inline.} =
+  if not col.hasNulls:
+    col.hasNulls = true
+    col.valid = newSeq[bool](rowCount)
+    for i in 0 ..< rowCount: col.valid[i] = true
+  col.valid[row] = false
+
+proc encodeFixed[kt: static DuckType, F](col: var SeqColumn, buf: var Vector[kt],
+    row, rowCount: int, val: F) {.inline.} =
+  ## Encodes one value with the same writer the scan used to call per query.
+  when F is Option:
+    if val.isSome:
+      writeScalarValue(buf, row, val.get)
+    else:
+      markNull(col, row, rowCount)
+  else:
+    writeScalarValue(buf, row, val)
+
+proc encodeVarlen[F](col: var SeqColumn, row, rowCount: int, val: F) {.inline.} =
+  when F is Option:
+    if val.isSome:
+      encodeVarlen(col, row, rowCount, val.get)
+    else:
+      markNull(col, row, rowCount)
+  elif F is string:
+    # Same rule as the vector writer: invalid UTF-8 becomes NULL.
+    if val.len > 0 and not isValidUtf8(unsafeAddr val[0], val.len):
+      markNull(col, row, rowCount)
+    else:
+      col.strs[row] = val
+  else: # seq[byte]
+    var bytes = newString(val.len)
+    if val.len > 0:
+      copyMem(addr bytes[0], unsafeAddr val[0], val.len)
+    col.strs[row] = move bytes
+
 proc toSeqSource*[T: object](values: openArray[T]): SeqSource[T] =
-  ## Copies `values` into a new `SeqSource` snapshot. Later changes to the
-  ## original sequence are not visible to the registered view; call `register`
-  ## again to refresh it. Raises `ValueError` when a row holds an uninitialized
-  ## `DateTime`/`Timestamp` field value.
-  var data = newSeq[T](values.len)
-  for index, value in values:
+  ## Copies `values` into a new `SeqSource` snapshot, encoded column-wise in
+  ## DuckDB's format. Later changes to the original sequence are not visible
+  ## to the registered view; call `register` again to refresh it. Raises
+  ## `ValueError` when a row holds an uninitialized `DateTime`/`Timestamp`
+  ## field value, or a value its column cannot hold (for example a decimal
+  ## wider than its `duckDecimal` width): such errors now surface here rather
+  ## than when the view is queried.
+  for value in values:
     for name, field in fieldPairs(value):
       discard name
       validateSeqFieldValue(field)
-    data[index] = value
-  SeqSource[T](data: move data)
+  let n = values.len
+  result = SeqSource[T](rowCount: n)
+  var probe: T
+  let structLt = logicalTypeFor(T)
+  var idx = 0
+  for name, field in fieldPairs(probe):
+    checkSeqField[typeof(field)](name)
+    const kt: DuckType = fieldDuckType(typeof(field))
+    let lt = newLogicalType(duckdb_struct_type_child_type(structLt.handle, idx.idx_t))
+    var col: SeqColumn
+    when kt == DuckType.Varchar or kt == DuckType.Blob:
+      col.layout = (when kt == DuckType.Varchar: sclVarchar else: sclBytes)
+      col.strs = newSeq[string](n)
+      for i in 0 ..< n:
+        for name2, field2 in fieldPairs(values[i]):
+          when name2 == name:
+            encodeVarlen(col, i, n, field2)
+    else:
+      col.layout = sclFixed
+      col.elemSize = fixedElemSize(kt, lt)
+      col.fixed = newSeq[byte](n * col.elemSize)
+      if n > 0:
+        var buf = bufferVector[kt](addr col.fixed[0], n, lt)
+        for i in 0 ..< n:
+          for name2, field2 in fieldPairs(values[i]):
+            when name2 == name:
+              encodeFixed(col, buf, i, n, field2)
+    result.cols.add move(col)
+    inc idx
 
 template isSeqObjectElement*(T: typedesc): bool =
   ## True when `T` is a plain user object type that `register` can scan as a
@@ -118,112 +231,48 @@ proc columns*[T: object](source: SeqSource[T]): seq[Column] =
     result.add newColumn(name, newLogicalType(childHandle), idx)
     inc idx
 
+
 proc cardinality*[T: object](source: SeqSource[T]): Cardinality =
   ## Exact row count of the snapshot.
-  knownCardinality(source.data.len)
+  knownCardinality(source.rowCount)
 
-macro buildSeqRangeFillFn(T: typedesc, source: typed, projectedIds: typed): untyped =
-  var typeNode = getTypeInst(T)
-  while typeNode.kind == nnkBracketExpr and typeNode.len == 2 and
-      typeNode[0].kind == nnkSym and typeNode[0].strVal == "typeDesc":
-    typeNode = typeNode[1]
-  let td = typeNode.getImpl
-  if td.kind != nnkTypeDef or td[2].kind != nnkObjectTy:
-    error("register(seq): expected an object type, got " & repr(typeNode), T)
-
-  var fields: seq[string]
-  let recList = td[2][2]
-  for f in recList:
-    case f.kind
-    of nnkIdentDefs:
-      for k in 0 ..< f.len - 2:
-        var nameNode = f[k]
-        if nameNode.kind == nnkPragmaExpr:
-          nameNode = nameNode[0]
-        if nameNode.kind == nnkPostfix:
-          nameNode = nameNode[1]
-        if nameNode.kind notin {nnkIdent, nnkSym}:
-          error("register(seq): unsupported field declaration", nameNode)
-        fields.add nameNode.strVal
-    of nnkRecCase, nnkRecWhen:
-      error("register(seq): variant objects are not supported", f)
-    else:
-      error("register(seq): unsupported object field node " & $f.kind, f)
-  if fields.len == 0:
-    error("register(seq): object type has no fields", T)
-
-  let srcSym = genSym(nskLet, "seqSrc")
-  let projSym = genSym(nskLet, "seqProj")
-  let firstSym = genSym(nskParam, "first")
-  let lastSym = genSym(nskParam, "last")
-  let rowCountSym = genSym(nskLet, "rowCount")
-  let chunkSym = genSym(nskParam, "chunk")
-
-  let dataExpr = newDotExpr(srcSym, ident"data")
-  let projLen = newDotExpr(projSym, ident"len")
-
-  var body = newStmtList()
-  # let rowCount = last - first
-  body.add newLetStmt(rowCountSym,
-    nnkInfix.newTree(ident"-", lastSym, firstSym))
-  body.add nnkIfStmt.newTree(
-    nnkElifBranch.newTree(
-      nnkInfix.newTree(ident"<=", rowCountSym, newLit 0),
-      newStmtList(nnkReturnStmt.newTree(newLit 0))))
-
-  let caseStmt = nnkCaseStmt.newTree(ident"fieldIdx")
-  var buf = newStmtList()
-  for idx, fieldName in fields:
-    let vecSym = genSym(nskLet, "vec")
-    let wSym = genSym(nskVar, "w")
-    let rSym = genSym(nskForVar, "r")
-    let fieldAccessAt0 = newDotExpr(
-      nnkBracketExpr.newTree(dataExpr, newLit 0), ident(fieldName))
-    let ktExpr = newCall(bindSym"seqFieldDuckType",
-      newCall(bindSym"typeof", fieldAccessAt0))
-    let branch = newStmtList()
-    branch.add newLetStmt(vecSym, newCall(
-      bindSym"duckdb_data_chunk_get_vector", chunkSym,
-      newCall(bindSym"idx_t", ident"outIdx")))
-    branch.add newVarStmt(wSym, newCall(
-      nnkBracketExpr.newTree(bindSym"initVector", ktExpr),
-      vecSym, rowCountSym))
-    let fieldAccess = newDotExpr(
-      nnkBracketExpr.newTree(dataExpr, nnkInfix.newTree(ident"+",
-        firstSym, rSym)), ident(fieldName))
-    branch.add nnkForStmt.newTree(rSym,
-      nnkInfix.newTree(ident"..<", newLit 0, rowCountSym),
-      newCall(bindSym"writeFieldValue", wSym, rSym, fieldAccess))
-    caseStmt.add nnkOfBranch.newTree(newLit idx, branch)
-
-  caseStmt.add nnkElse.newTree(newStmtList(
-    nnkRaiseStmt.newTree(newCall(ident"newException", ident"ValueError",
-      newLit("register(seq): invalid projected column index")))))
-
-  buf.add newLetStmt(ident"fieldIdx",
-    nnkBracketExpr.newTree(projSym, ident"outIdx"))
-  buf.add caseStmt
-  body.add nnkForStmt.newTree(ident"outIdx",
-    nnkInfix.newTree(ident"..<", newLit 0, projLen), buf)
-  body.add rowCountSym
-
-  let lam = newProc(
-    name = newEmptyNode(),
-    params = @[
-      bindSym"int",
-      newIdentDefs(chunkSym, bindSym"duckdb_data_chunk"),
-      newIdentDefs(firstSym, bindSym"int"),
-      newIdentDefs(lastSym, bindSym"int"),
-    ],
-    body = body,
-    procType = nnkLambda,
-    pragmas = nnkPragma.newTree(ident"closure", ident"gcsafe"))
-
-  result = quote do:
-    block:
-      let `srcSym` = `source`
-      let `projSym` = `projectedIds`
-      `lam`
+{.push overflowChecks: off, boundChecks: off.}
+proc fillColumn(col: SeqColumn, vec: duckdb_vector, first, n: int) =
+  ## Writes snapshot rows `first ..< first + n` of one column into `vec`
+  ## (rows 0 ..< n). The caller checked the range against the snapshot.
+  case col.layout
+  of sclFixed:
+    copyMem(duckdb_vector_get_data(vec),
+      unsafeAddr col.fixed[first * col.elemSize], n * col.elemSize)
+  of sclVarchar:
+    # Strings of <= 12 bytes are stored inline in `duckdb_string_t`; longer
+    # ones are copied into the output vector's own string heap, so the output
+    # never points into the snapshot. Already UTF-8-checked at registration.
+    let slot = cast[ptr UncheckedArray[duckdb_string_t]](duckdb_vector_get_data(vec))
+    for r in 0 ..< n:
+      let s = unsafeAddr col.strs[first + r]
+      let length = s[].len
+      if length <= 12:
+        slot[r].value.inlined.length = uint32(length)
+        let dst = addr slot[r].value.inlined.inlined[0]
+        zeroMem(dst, 12)
+        if length > 0:
+          copyMem(dst, unsafeAddr s[][0], length)
+      else:
+        duckdb_unsafe_vector_assign_string_element_len(vec, r.idx_t,
+          cast[cstring](unsafeAddr s[][0]), length.idx_t)
+  of sclBytes:
+    for r in 0 ..< n:
+      let s = unsafeAddr col.strs[first + r]
+      duckdb_vector_assign_string_element_len(vec, r.idx_t,
+        cast[cstring](if s[].len > 0: unsafeAddr s[][0] else: nil), s[].len.idx_t)
+  if col.hasNulls:
+    duckdb_vector_ensure_validity_writable(vec)
+    let validity = duckdb_vector_get_validity(vec)
+    for r in 0 ..< n:
+      if not col.valid[first + r]:
+        duckdb_validity_set_row_invalid(validity, r.idx_t)
+{.pop.}
 
 proc newRangeProjectedFiller*[T: object](
     source: SeqSource[T], projectedIds: seq[int]): RangeFillFn =
@@ -231,7 +280,22 @@ proc newRangeProjectedFiller*[T: object](
   ## chunk for the projected columns (output column `i` receives source column
   ## `projectedIds[i]`). Only reads the snapshot, so it is safe to call from
   ## several DuckDB worker threads at once.
-  buildSeqRangeFillFn(T, source, projectedIds)
+  let src = source
+  let proj = projectedIds
+  result = proc(chunk: duckdb_data_chunk, first, last: int): int {.closure, gcsafe.} =
+    let n = last - first
+    if n <= 0:
+      return 0
+    if first < 0 or last > src.rowCount:
+      raise newException(IndexDefect, "register(seq): rows " & $first & " ..< " &
+        $last & " outside the snapshot of " & $src.rowCount & " rows")
+    for outIdx in 0 ..< proj.len:
+      let fieldIdx = proj[outIdx]
+      if fieldIdx < 0 or fieldIdx >= src.cols.len:
+        raise newException(ValueError, "register(seq): invalid projected column index")
+      fillColumn(src.cols[fieldIdx],
+        duckdb_data_chunk_get_vector(chunk, outIdx.idx_t), first, n)
+    n
 
 proc newProjectedFiller*[T: object](
     source: SeqSource[T], projectedIds: seq[int]): FillFn =
@@ -240,7 +304,7 @@ proc newProjectedFiller*[T: object](
   ## `projectedIds[i]`). Each returned filler keeps its own cursor starting at
   ## row 0, so repeated and concurrent scans are independent.
   let rangeFill = source.newRangeProjectedFiller(projectedIds)
-  let totalRows = source.data.len
+  let totalRows = source.rowCount
   var cursor = 0
   result = proc(chunk: duckdb_data_chunk): int {.closure, gcsafe.} =
     if cursor >= totalRows:
@@ -252,9 +316,6 @@ proc newProjectedFiller*[T: object](
 proc newFiller*[T: object](source: SeqSource[T]): FillFn =
   ## Returns a fresh filler over every column of `source`.
   var ids: seq[int]
-  var probe: T
-  for name, field in fieldPairs(probe):
-    discard name
-    discard field
-    ids.add ids.len
+  for i in 0 ..< source.cols.len:
+    ids.add i
   source.newProjectedFiller(ids)

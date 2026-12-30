@@ -168,7 +168,9 @@ proc scanBind(info: BindInfo) {.cdecl.} =
     # (`compressed_materialization.cpp:786-794` needs a max string length),
     # generic `sum` instead of `sum_no_overflow`, and a group estimate of
     # "every row distinct". Measured on TPC-H lineitem (300k rows, GROUP BY a
-    # 7-value VARCHAR): the missing stats cost 0.45 ms of a 6.2 ms query.
+    # 7-value VARCHAR): the missing stats cost ~0.45 ms per query; with the
+    # columnar seq snapshot (P17) that is most of what remains (3.84 vs
+    # 3.56 ms for the native table).
     #
     # Future (DuckDB >= 2.1, unstable): the v2 C API has a stats callback,
     # `duckdb_v2_table_function_set_stats_callback` (duckdb_v2.h:20720),

@@ -631,6 +631,25 @@ proc setString*[kt: static DuckType](v: var Vector[kt], i: int,
   else:
     {.error: "setString only supports VARCHAR/BIT/BLOB vectors; got " & $kt.}
 
+proc bufferVector*[kt: static DuckType](
+    data: pointer, length: int, lt: LogicalType): Vector[kt] =
+  ## A `Vector[kt]` over a plain memory buffer instead of a DuckDB vector, so
+  ## the element encoders of `[]=` can fill a buffer in DuckDB's in-memory
+  ## format (the `register(seq)` columnar snapshot). Only fixed-width kinds;
+  ## `lt` supplies a decimal's width/scale and an enum's storage width. There
+  ## is no validity mask and no DuckDB vector: `setNull` and string kinds are
+  ## not available on the result.
+  when kt in DuckStringKind or kt in DuckBlobKind or kt in DuckComplexKind or
+      kt == DuckType.Bignum:
+    {.error: "bufferVector supports fixed-width kinds only; got " & $kt.}
+  result.data = data
+  result.length = length
+  when kt == DuckType.Decimal:
+    result.scale = int8(duckdb_decimal_scale(lt.handle))
+    result.width = int8(duckdb_decimal_width(lt.handle))
+  elif kt == DuckType.Enum:
+    result.enumWidth = cast[DuckType](duckdb_enum_internal_type(lt.handle))
+
 proc initVector*[kt: static DuckType](
     vec: duckdb_vector, length: int
   ): Vector[kt] {.inline.} =
@@ -1083,6 +1102,12 @@ proc utf8ValidAsciiFast(data: pointer, length: int): bool {.inline.} =
     return true
   duckdb_destroy_error_data(addr err)
   false
+
+proc isValidUtf8*(data: pointer, length: int): bool {.inline.} =
+  ## Exactly DuckDB's VARCHAR validity rule (ASCII fast path, then
+  ## `duckdb_valid_utf8_check`). Used by the `register(seq)` snapshot to
+  ## validate strings once at registration instead of on every scan.
+  utf8ValidAsciiFast(data, length)
 
 proc setValidatedString*[kt: static DuckType](
     v: var Vector[kt], i: int, data: pointer, length: int) {.inline.} =

@@ -77,7 +77,7 @@ template seqFieldDuckType*(T: typedesc): static DuckType =
     {.error: "register(seq): unsupported field type " & $T.}
   kind
 
-proc writeScalarValue[kt: static DuckType, F](
+proc writeScalarValue*[kt: static DuckType, F](
     w: var Vector[kt], row: int, val: F) {.inline.} =
   when kt == DuckType.Timestamp:
     when F is Timestamp:
