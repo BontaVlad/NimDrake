@@ -30,6 +30,7 @@
 import std/[options, strutils, tables, times, typetraits]
 
 import ./qresult
+import ./codec
 import ./stats
 import ./types
 import ./field_pragmas
@@ -372,7 +373,8 @@ proc rowPlan*[T: object | tuple](chunk: DataChunk): DecodePlan =
 # Row decoding
 # ---------------------------------------------------------------------------
 
-proc decodeScalar[T](destination: var T, view: ColumnView, row: int) =
+proc decodeScalar[T](destination: var T, view: ptr ColumnView, row: int)
+    {.inline.} =
   const kind = fieldKind(T)
   when kind == DuckType.Invalid:
     {.error: "unsupported struct mapping field type " & $T.}
@@ -380,17 +382,16 @@ proc decodeScalar[T](destination: var T, view: ColumnView, row: int) =
     # readCell reads through a non-owning view: no per-cell DataChunk
     # reference copy (and so no reference counting) for every row and field.
     when kind in DuckComplexKind:
-      let value = view.bindAs(kind)[row]
-    else:
-      let value = view.readCell(kind, row)
-    when T is int:
-      destination = int(value)
+      destination = view[].bindAs(kind)[row]
+    elif T is int:
+      destination = int(view[].readCell(kind, row))
     elif T is uint:
-      destination = uint(value)
+      destination = uint(view[].readCell(kind, row))
     else:
-      destination = value
+      destination = view[].readCell(kind, row)
 
-proc requireCell[T](plan: DecodePlan, slot, row: int): lent ColumnView =
+proc requireCell[T](plan: DecodePlan, slot, row: int): ptr ColumnView
+    {.inline.} =
   ## The bound view for node `slot`, borrowed from the plan (not copied: a
   ## copy would count references to its chunk and logical type per cell);
   ## raises `ValueError` when the cell is NULL (never called for `Option`
@@ -398,11 +399,12 @@ proc requireCell[T](plan: DecodePlan, slot, row: int): lent ColumnView =
   if not plan.slots[slot].valid(row):
     raise newException(ValueError,
       "NULL in non-optional field of type " & $T)
-  plan.slots[slot]
+  addr plan.slots[slot]
 
-proc convertMapScalar[T](raw: nimOf(fieldKind(T))): T {.inline.} =
+proc convertMapScalar[T](raw: sink nimOf(fieldKind(T))): T {.inline.} =
   ## Converts a map key/value read from a `MapView` into the Nim field type
-  ## `T` (handling `int`/`uint`/`DateTime` narrowing/widening aliases).
+  ## `T` (handling `int`/`uint`/`DateTime` narrowing/widening aliases). Takes
+  ## the raw cell as `sink` so string/seq payloads move instead of copying.
   when T is int:
     int(raw)
   elif T is uint:
@@ -413,12 +415,12 @@ proc convertMapScalar[T](raw: nimOf(fieldKind(T))): T {.inline.} =
     raw
 
 proc decodeAt[T](destination: var T, plan: DecodePlan, slot: int,
-                 row: int): int
+                 row: int): int {.inline.}
   ## Decodes the node at `slot` for `row` into `destination` and returns the
   ## next slot. Mirrors `collect` exactly.
 
 proc decodeAt[T](destination: var T, plan: DecodePlan, slot: int,
-                 row: int): int =
+                 row: int): int {.inline.} =
   when T is Option:
     type Value = unwrapped(T)
     let absent = plan.hasMissing and slot in plan.missing
@@ -435,8 +437,8 @@ proc decodeAt[T](destination: var T, plan: DecodePlan, slot: int,
   elif T is seq:
     type Element = typeof(default(T)[0])
     discard requireCell[T](plan, slot, row)
-    destination = cast[ListViewBox[fieldKind(Element)]](
-      plan.lists[slot]).view[row]
+    let lv = addr cast[ListViewBox[fieldKind(Element)]](plan.lists[slot]).view
+    destination = borrowList(lv, row).toSeq
     result = slot + 1
   elif T is Table or T is OrderedTable:
     discard requireCell[T](plan, slot, row)
@@ -444,15 +446,19 @@ proc decodeAt[T](destination: var T, plan: DecodePlan, slot: int,
     type Value = mapValueType(T)
     const keyKind = fieldKind(Key)
     const valueKind = fieldKind(Value)
-    let mapView = cast[MapBox[keyKind, valueKind]](plan.maps[slot]).view
-    destination.clear()
-    for key, value in mapView[row]:
+    let mv = addr cast[MapBox[keyKind, valueKind]](plan.maps[slot]).view
+    let count = mapRowLen(mv, row)
+    when T is OrderedTable:
+      destination = initOrderedTable[Key, Value](count)
+    else:
+      destination = initTable[Key, Value](count)
+    eachMapEntry(mv, row, key, value):
       destination[convertMapScalar[Key](key)] =
         convertMapScalar[Value](value)
     result = slot + 1
   elif T is enum:
     let view = requireCell[T](plan, slot, row)
-    let raw = view.bindAs(DuckType.Enum)[row].int
+    let raw = view[].readCell(DuckType.Enum, row).int
     let table = plan.enumBySlot[slot]
     if raw < 0 or raw >= table.len:
       raise newException(ValueError, "ENUM index is outside its schema")
@@ -460,43 +466,43 @@ proc decodeAt[T](destination: var T, plan: DecodePlan, slot: int,
     result = slot + 1
   elif T is ZonedTime:
     let view = requireCell[T](plan, slot, row)
-    case view.kind
+    case view[].kind
     of DuckType.TimeTz:
-      destination = view.bindAs(DuckType.TimeTz)[row]
+      destination = view[].readCell(DuckType.TimeTz, row)
     of DuckType.TimestampTz:
-      destination = view.bindAs(DuckType.TimestampTz)[row]
+      destination = view[].readCell(DuckType.TimestampTz, row)
     of DuckType.TimestampTzNs:
-      destination = view.bindAs(DuckType.TimestampTzNs)[row]
+      destination = view[].readCell(DuckType.TimestampTzNs, row)
     else:
       raise newException(ValueError,
-        "cannot decode " & $view.kind & " as ZonedTime")
+        "cannot decode " & $view[].kind & " as ZonedTime")
     result = slot + 1
   elif T is DateTime:
     let view = requireCell[T](plan, slot, row)
-    case view.kind
+    case view[].kind
     of DuckType.Timestamp:
-      destination = DateTime(view.bindAs(DuckType.Timestamp)[row])
+      destination = DateTime(view[].readCell(DuckType.Timestamp, row))
     of DuckType.Date:
-      destination = view.bindAs(DuckType.Date)[row]
+      destination = view[].readCell(DuckType.Date, row)
     of DuckType.TimestampS:
-      destination = view.bindAs(DuckType.TimestampS)[row]
+      destination = view[].readCell(DuckType.TimestampS, row)
     of DuckType.TimestampMs:
-      destination = view.bindAs(DuckType.TimestampMs)[row]
+      destination = view[].readCell(DuckType.TimestampMs, row)
     of DuckType.TimestampNs:
-      destination = view.bindAs(DuckType.TimestampNs)[row]
+      destination = view[].readCell(DuckType.TimestampNs, row)
     else:
       raise newException(ValueError,
-        "cannot decode " & $view.kind & " as DateTime")
+        "cannot decode " & $view[].kind & " as DateTime")
     result = slot + 1
   elif T is tuple:
-    discard requireCell[T](plan, slot, row).bindAs(DuckType.Struct)
+    discard requireCell[T](plan, slot, row)
     result = slot + 1
     for _, field in fieldPairs(destination):
       result = decodeAt[typeof(field)](field, plan, result, row)
   elif T is object:
     const kind = fieldKind(T)
     when kind == DuckType.Invalid:
-      discard requireCell[T](plan, slot, row).bindAs(DuckType.Struct)
+      discard requireCell[T](plan, slot, row)
       result = slot + 1
       for _, field in fieldPairs(destination):
         result = decodeAt[typeof(field)](field, plan, result, row)
@@ -507,7 +513,10 @@ proc decodeAt[T](destination: var T, plan: DecodePlan, slot: int,
     decodeScalar(destination, requireCell[T](plan, slot, row), row)
     result = slot + 1
 
-proc decodeRow[T](plan: DecodePlan, row: int): T
+proc decodeRowInto[T](destination: var T, plan: DecodePlan,
+                      row: int) {.inline.}
+
+proc decodeRow[T](plan: DecodePlan, row: int): T {.inline.}
 
 template scalarField(F: typedesc): bool =
   ## Whether a field of type `F` decodes as one scalar cell (the
@@ -712,16 +721,128 @@ proc decodeChunkInto[T](plan: DecodePlan, destination: var seq[T],
       decodeColumnsInto(plan, destination, base, n)
       return
   for row in 0 ..< n:
-    destination[base + row] = decodeRow[T](plan, row)
+    decodeRowInto(destination[base + row], plan, row)
 
-proc decodeRow[T](plan: DecodePlan, row: int): T =
+proc decodeRowInto[T](destination: var T, plan: DecodePlan,
+                      row: int) {.inline.} =
+  ## Decodes row `row` straight into a destination value (no temporary object
+  ## copy/move per row).
   when T is object:
     if plan.rootStruct:
-      discard decodeAt(result, plan, 0, row)
+      discard decodeAt(destination, plan, 0, row)
       return
   var slot = 0
-  for _, field in fieldPairs(result):
+  for _, field in fieldPairs(destination):
     slot = decodeAt[typeof(field)](field, plan, slot, row)
+
+template flatValue(F: typedesc): bool =
+  ## Fields the flat row fast path decodes: scalars plus `DateTime`.
+  scalarField(F) or F is DateTime
+
+proc flatObject[T](): bool {.compileTime.} =
+  ## Whether `T` is an object whose every field is a flat scalar, a
+  ## `DateTime` or an `Option` of one (no enums, nested structs, lists or
+  ## maps), so a row can be decoded with no per-field plan dispatch.
+  when T is object:
+    result = fieldKind(T) == DuckType.Invalid
+    var probe: T
+    for _, field in fieldPairs(probe):
+      when typeof(field) is Option:
+        if not flatValue(unwrapped(typeof(field))):
+          result = false
+      elif not flatValue(typeof(field)):
+        result = false
+  else:
+    result = false
+
+template readFlatRaw[F](view: ptr ColumnView, row: int): F =
+  ## Reads one non-NULL flat scalar cell straight from the bound view's
+  ## buffer, like `readCell` but without the kind check (the plan validated
+  ## the kind once), the Vector wrapper/destructor, or the validity check
+  ## (the caller checked).
+  const kind = fieldKind(F)
+  let data = view[].data
+  when F is DateTime:
+    case view[].kind
+    of DuckType.Timestamp:
+      DateTime(fromTimestamp(cast[ptr UncheckedArray[int64]](data)[row]))
+    of DuckType.Date:
+      fromDuckDate(cast[ptr UncheckedArray[int32]](data)[row])
+    of DuckType.TimestampS:
+      fromDuckTimestampS(cast[ptr UncheckedArray[int64]](data)[row])
+    of DuckType.TimestampMs:
+      fromDuckTimestampMs(cast[ptr UncheckedArray[int64]](data)[row])
+    of DuckType.TimestampNs:
+      fromDuckTimestampNs(cast[ptr UncheckedArray[int64]](data)[row])
+    else:
+      raise newException(ValueError,
+        "cannot decode " & $view[].kind & " as DateTime")
+  elif F is Timestamp:
+    fromTimestamp(cast[ptr UncheckedArray[int64]](data)[row])
+  elif F is DecimalType:
+    fromDuckDecimal(view[].scale, view[].width, data, row)
+  elif F is string:
+    decodeDuckString(addr cast[ptr UncheckedArray[duckdb_string_t]](data)[row])
+  elif F is seq[byte]:
+    decodeDuckBlob(addr cast[ptr UncheckedArray[duckdb_string_t]](data)[row])
+  elif F is bool:
+    bool(cast[ptr UncheckedArray[uint8]](data)[row])
+  elif F is int:
+    int(cast[ptr UncheckedArray[nimOf(kind)]](data)[row])
+  elif F is uint:
+    uint(cast[ptr UncheckedArray[nimOf(kind)]](data)[row])
+  elif F is int8 or F is int16 or F is int32 or F is int64 or
+      F is uint8 or F is uint16 or F is uint32 or F is uint64:
+    cast[ptr UncheckedArray[F]](data)[row]
+  elif F is float32 or F is float64:
+    cast[ptr UncheckedArray[F]](data)[row]
+  else:
+    view[].readCell(kind, row)
+
+{.push overflowChecks: off, boundChecks: off.}
+proc decodeRowFlat[T: object](plan: DecodePlan, row: int): T {.inline.} =
+  ## Row decoder for `flatObject[T]()` objects: every field is read straight
+  ## from its bound view, with the slot index known at compile time.
+  ## Overflow and bound checks are off: `slot` only steps through the plan's
+  ## own slots, which `slotsFor(T)` sized for exactly this field list.
+  var slot = 0
+  for _, field in fieldPairs(result):
+    type F = typeof(field)
+    when F is Option:
+      type V = unwrapped(F)
+      if (plan.hasMissing and slot in plan.missing) or
+          not plan.slots[slot].valid(row):
+        field = none(V)
+      else:
+        field = some(readFlatRaw[V](unsafeAddr plan.slots[slot + 1], row))
+      inc slot, 1 + slotsFor(V)
+    else:
+      let view = unsafeAddr plan.slots[slot]
+      if not view[].valid(row):
+        raise newException(ValueError,
+          "NULL in non-optional field of type " & $F)
+      when F is DateTime:
+        decodeDuckDateInto(field, view[].kind, view[].data, row)
+      elif F is DecimalType:
+        var d = fromDuckDecimal(view[].scale, view[].width, view[].data, row)
+        field.x = d.x
+        d.x = nil
+      else:
+        field = readFlatRaw[F](view, row)
+      inc slot
+{.pop.}
+
+proc decodeRowAt*[T: object | tuple](plan: DecodePlan, row: int): T {.inline.} =
+  ## Decodes one row of a planned chunk; uses the flat fast path when `T` is a
+  ## flat object. Internal helper for `rows` and the streaming fetch helpers.
+  when T is object:
+    when flatObject[T]():
+      if not plan.rootStruct:
+        return decodeRowFlat[T](plan, row)
+  decodeRow[T](plan, row)
+
+proc decodeRow[T](plan: DecodePlan, row: int): T {.inline.} =
+  decodeRowInto(result, plan, row)
 
 # ---------------------------------------------------------------------------
 # Public surface: toSeq / toSeqInto / rows
@@ -799,10 +920,21 @@ iterator rows*[T: object | tuple](chunk: DataChunk, _: typedesc[T]): T =
   ## Yields each row of `chunk` decoded into `T` without building a sequence.
   ## `T` may be an object or a tuple (matched positionally to the columns).
   let plan = rowPlan[T](chunk)
-  for row in 0..<chunk.len:
-    let decoded = statsTimedValue(decode, decodeRow[T](plan, row))
-    statsCount(rowsDecoded, 1)
-    yield decoded
+  when flatObject[T]():
+    if not plan.rootStruct:
+      for row in 0..<chunk.len:
+        statsCount(rowsDecoded, 1)
+        yield statsTimedValue(decode, decodeRowFlat[T](plan, row))
+    else:
+      for row in 0..<chunk.len:
+        let decoded = statsTimedValue(decode, decodeRow[T](plan, row))
+        statsCount(rowsDecoded, 1)
+        yield decoded
+  else:
+    for row in 0..<chunk.len:
+      let decoded = statsTimedValue(decode, decodeRow[T](plan, row))
+      statsCount(rowsDecoded, 1)
+      yield decoded
 
 iterator rows*[T: object | tuple](resultSet: QResult[Materialized],
                                   _: typedesc[T]): T =
@@ -810,6 +942,12 @@ iterator rows*[T: object | tuple](resultSet: QResult[Materialized],
   ## object or a tuple (matched positionally to the columns).
   for chunk in resultSet.chunks:
     let plan = rowPlan[T](chunk)
+    when flatObject[T]():
+      if not plan.rootStruct:
+        for row in 0..<chunk.len:
+          statsCount(rowsDecoded, 1)
+          yield statsTimedValue(decode, decodeRowFlat[T](plan, row))
+        continue
     for row in 0..<chunk.len:
       let decoded = statsTimedValue(decode, decodeRow[T](plan, row))
       statsCount(rowsDecoded, 1)
@@ -822,6 +960,12 @@ iterator rows*[T: object | tuple](resultSet: QResult[Streaming],
   ## to the columns).
   for chunk in items(resultSet):
     let plan = rowPlan[T](chunk)
+    when flatObject[T]():
+      if not plan.rootStruct:
+        for row in 0..<chunk.len:
+          statsCount(rowsDecoded, 1)
+          yield statsTimedValue(decode, decodeRowFlat[T](plan, row))
+        continue
     for row in 0..<chunk.len:
       let decoded = statsTimedValue(decode, decodeRow[T](plan, row))
       statsCount(rowsDecoded, 1)

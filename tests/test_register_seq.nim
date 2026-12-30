@@ -235,6 +235,34 @@ test "register(seq) — projection pushdown fills only requested columns":
   check con.execute(
     "SELECT color::VARCHAR FROM people WHERE id = 3").scalar(DuckType.Varchar) == "green"
 
+test "register(seq) — UTF-8 validation: invalid becomes NULL, short and long":
+  type StrRow = object
+    id: int64
+    s: string
+  let con = newDatabase().connect()
+  let goodShort = "caf\u00e9"                 # valid non-ASCII, 5 bytes
+  let goodLong = "unicode \u00e9 " & "abcdefghijkl" # valid, > 12 bytes
+  let badShort = "a\xffb"                     # invalid byte, <= 12 bytes
+  let badLong = "abcdefghijklmnop\xff"        # invalid byte, > 12 bytes
+  let rows = @[
+    StrRow(id: 1, s: goodShort),
+    StrRow(id: 2, s: goodLong),
+    StrRow(id: 3, s: badShort),
+    StrRow(id: 4, s: badLong),
+    StrRow(id: 5, s: ""),
+  ]
+  con.register(rows, name = "strs")
+  check con.execute(
+    "SELECT count(*) FROM strs WHERE s IS NULL").scalar(DuckType.BigInt) == 2
+  check con.execute(
+    "SELECT s FROM strs WHERE id = 1").scalar(DuckType.Varchar) == goodShort
+  check con.execute(
+    "SELECT s FROM strs WHERE id = 2").scalar(DuckType.Varchar) == goodLong
+  check con.execute(
+    "SELECT s IS NULL FROM strs WHERE id = 5").scalar(DuckType.Boolean) == false
+  check con.execute(
+    "SELECT s FROM strs WHERE id = 5").scalar(DuckType.Varchar) == ""
+
 proc acceptsTableSource[S: TableSource](s: S) =
   discard s.columns
   discard s.cardinality

@@ -24,7 +24,7 @@
 import std/[options, times]
 import nint128
 
-import /[types, qresult, database, query, struct_mapping, codec]
+import /[types, qresult, database, query, struct_mapping, codec, stats]
 
 type
   Args = (tuple or object)
@@ -184,18 +184,26 @@ proc value*[T; A: Args](con: Connection, _: typedesc[T], sql: string,
   ## overload for the type and NULL rules.
   valueFrom(con.execute(sql, args), T)
 
+template streamRows(resultSet: QResult[Streaming], T: typedesc) =
+  ## Yields each row of `resultSet` decoded into `T`; expands inside the
+  ## `stream` iterators so each row is moved once, not through a nested yield.
+  let res = resultSet
+  for chunk in items(res):
+    let plan = rowPlan[T](chunk)
+    for row in 0..<chunk.len:
+      statsCount(rowsDecoded, 1)
+      yield statsTimedValue(decode, decodeRowAt[T](plan, row))
+
 iterator stream*[T: object](con: Connection, _: typedesc[T], sql: string): T =
   ## Prepares `sql` and yields each row decoded into `T` without building a
   ## sequence; the result streams chunk by chunk. The connection stays busy
   ## until the loop ends.
   let stmt = con.newStatement(sql)
-  for row in con.executeStreaming(stmt).rows(T):
-    yield row
+  streamRows(con.executeStreaming(stmt), T)
 
 iterator stream*[T: object, A: Args](con: Connection, _: typedesc[T],
     sql: string, args: A): T =
   ## Executes `sql` with `args`, using the statement cache if it is on, and yields each
   ## row decoded into `T` lazily. See the no-argument overload for streaming
   ## semantics.
-  for row in con.executeStreaming(sql, args).rows(T):
-    yield row
+  streamRows(con.executeStreaming(sql, args), T)

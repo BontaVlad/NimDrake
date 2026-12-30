@@ -43,6 +43,7 @@ suite "toJson":
     check node[1]["name"].getStr == "there"
     check node[1]["ok"].getBool == false
     check node[1]["missing"].getInt == 7
+    check r.toJsonString() == $node
 
   test "encodes nested lists, structs, and maps":
     let con = newDatabase().connect()
@@ -61,6 +62,7 @@ suite "toJson":
     check row["holes"][0].getInt == 1
     check row["holes"][1].kind == JNull
     check row["holes"][2].getInt == 3
+    check r.toJsonString() == $r.toJson()
 
   test "encodes temporal, decimal, and uuid as strings":
     let con = newDatabase().connect()
@@ -77,11 +79,125 @@ suite "toJson":
     check row["ts"].getStr == "2024-01-15 10:30:00"
     check row["amount"].getStr == "12.35"
     check row["id"].getStr == "0f8fad5b-d9cb-469f-a165-70867728950e"
+    check r.toJsonString() == $r.toJson()
 
   test "empty result is an empty JSON array":
     let con = newDatabase().connect()
     let r = con.execute("SELECT 1 AS a WHERE false")
     check r.toJson() == parseJson("[]")
+    check r.toJsonString() == "[]"
+
+suite "toJsonString":
+  proc hasType(typeName: string): bool =
+    let con = newDatabase().connect()
+    try:
+      discard con.execute("SELECT NULL::" & typeName)
+      result = true
+    except OperationError:
+      result = false
+
+  test "matches $toJson() for all scalar kinds and integer widths":
+    let con = newDatabase().connect()
+    let r = con.execute("""
+      SELECT true AS b, 127::TINYINT AS i8, 32767::SMALLINT AS i16,
+             2147483647::INTEGER AS i32, 9223372036854775807::BIGINT AS i64,
+             255::UTINYINT AS u8, 65535::USMALLINT AS u16,
+             4294967295::UINTEGER AS u32, 18446744073709551615::UBIGINT AS u64,
+             9223372036854775807::HUGEINT AS h_fit,
+             18446744073709551615::UHUGEINT AS uh_fit,
+             NULL::BIGINT AS nul, 1.5::FLOAT AS f32, -2.25::DOUBLE AS f64
+      UNION ALL
+      SELECT false, -128, -32768, -2147483648, -9223372036854775808,
+             0, 0, 0, 0,
+             9223372036854775808::HUGEINT,
+             18446744073709551616::UHUGEINT,
+             NULL, 0::FLOAT, 0::DOUBLE
+    """)
+    check r.toJsonString() == $r.toJson()
+
+  test "matches $toJson() for escaping, control characters and column names":
+    let con = newDatabase().connect()
+    let r = con.execute("""
+      SELECT
+        'plain' AS a,
+        'has "quote" and \ escape' AS "q""k",
+        'line' || chr(10) || 'tab' || chr(9) || 'cr' || chr(13) ||
+          chr(8) || chr(12) || chr(11) || chr(1) || chr(7) ||
+          chr(14) || chr(27) || chr(31) AS ctrl,
+        'héllo — 😀' AS utf8,
+        '' AS empty,
+        NULL::VARCHAR AS missing
+    """)
+    check r.toJsonString() == $r.toJson()
+    check r.toJsonString() ==
+      "[{\"a\":\"plain\",\"q\\\"k\":\"has \\\"quote\\\" and \\\\ escape\"," &
+      "\"ctrl\":\"line\\ntab\\tcr\\r\\b\\f\\u000b\\u0001\\u0007\\u000E" &
+      "\\u001B\\u001F\",\"utf8\":\"héllo — 😀\",\"empty\":\"\",\"missing\":null}]"
+
+  test "matches $toJson() for nested values with special characters":
+    let con = newDatabase().connect()
+    let r = con.execute("""
+      SELECT [1, NULL, 3] AS xs,
+             ['a"b', 'c\d', 'e' || chr(10) || 'f'] AS ss,
+             {'a': 1, 'b': 'x'} AS st,
+             MAP {'k"1': 2, 'j': 3} AS m,
+             MAP {1: 'one', 2: 'two'} AS mi
+    """)
+    check r.toJsonString() == $r.toJson()
+
+  test "matches $toJson() for temporal, decimal and uuid values":
+    let con = newDatabase().connect()
+    let r = con.execute("""
+      SELECT DATE '2024-01-15' AS d,
+             TIME '10:30:00' AS t,
+             TIMESTAMP '2024-01-15 10:30:00' AS ts,
+             TIMESTAMPTZ '2024-01-15 10:30:00+00' AS tstz,
+             INTERVAL '1 day 2 hours' AS iv,
+             -1234567890123.45::DECIMAL(15, 2) AS amount,
+             '0f8fad5b-d9cb-469f-a165-70867728950e'::UUID AS id
+      UNION ALL
+      SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL
+    """)
+    check r.toJsonString() == $r.toJson()
+
+  test "matches $toJson() for BIT, BIGNUM, GEOMETRY and VARIANT":
+    var missing: seq[string]
+    for t in ["BIT", "BIGNUM", "GEOMETRY", "VARIANT"]:
+      if not hasType(t):
+        missing.add t
+    if missing.len > 0:
+      echo "SKIP newer-types JSON: DuckDB " & $duckdb_library_version() &
+        " lacks " & missing.join(", ")
+      skip()
+    let con = newDatabase().connect()
+    let r = con.execute("""
+      SELECT '101'::BIT AS bit, ['101'::BIT, NULL::BIT, '0'::BIT] AS bits,
+             '0'::BIGNUM AS bn0, '-123456789012345678901234567890'::BIGNUM AS bn,
+             'POINT (1 2)'::GEOMETRY AS geom, 1::VARIANT AS var,
+             NULL::BIT AS nbit, NULL::BIGNUM AS nbn,
+             NULL::GEOMETRY AS ngeom, NULL::VARIANT AS nvar
+    """)
+    check r.toJsonString() == $r.toJson()
+
+  test "matches $toJson() for unknown future column kinds":
+    let chunk = newDataChunk(@[newColumn("x", newLogicalType(DuckType.Integer))])
+    chunk.setSize(1)
+    var w = chunk.bindAs(0, DuckType.Integer)
+    w[0] = 7'i32
+    chunk.meta.columns[0].kind = DuckType.Any
+    let q = QResult[Materialized](meta: chunk.meta, chunks: @[chunk], rlen: 1)
+    check q.toJsonString() == $q.toJson()
+    check q.toJsonString() == "[{\"x\":\"<Any>\"}]"
+
+  test "matches $toJson() across multiple chunks":
+    let con = newDatabase().connect()
+    let r = con.execute("""
+      SELECT i::BIGINT AS i, 'v' || i AS s,
+             (i * 100 + 7)::DECIMAL(12, 2) AS d
+      FROM range(1, 5000) AS t(i) ORDER BY i
+    """)
+    check r.chunks.len > 1
+    check r.toJsonString() == $r.toJson()
 
 suite "toCsv":
   test "quotes per RFC 4180 and renders NULL as an empty field":

@@ -187,6 +187,65 @@ suite "codec values — decimal fast path":
         check $fromDuckDecimal(scale, 9'i8, addr b32, 0) ==
           stringPath(raw.int64, scale)
 
+suite "codec values — decimal encoding (mpdecimal fast path)":
+  test "scale greater than the value's digits pads zeros":
+    check toDuckDecimal(newDecimal("12.3"), 18'i8, 2'i8) == i128(1230)
+    check toDuckDecimal(newDecimal("12.3"), 18'i8, 3'i8) == i128(12300)
+    check toDuckDecimal(newDecimal("12"), 18'i8, 2'i8) == i128(1200)
+    check toDuckDecimal(newDecimal("0.001"), 18'i8, 4'i8) == i128(10)
+    check toDuckDecimal(newDecimal("0"), 18'i8, 2'i8) == i128(0)
+    check toDuckDecimal(newDecimal("-0.0"), 18'i8, 2'i8) == i128(0)
+
+  test "negative values round half-up on the magnitude":
+    check toDuckDecimal(newDecimal("-12.345"), 18'i8, 2'i8) == i128(-1235)
+    check toDuckDecimal(newDecimal("-12.344"), 18'i8, 2'i8) == i128(-1234)
+    check toDuckDecimal(newDecimal("-0.005"), 18'i8, 2'i8) == i128(-1)
+    check toDuckDecimal(newDecimal("-0.004"), 18'i8, 2'i8) == i128(0)
+    check toDuckDecimal(newDecimal("-9.994"), 18'i8, 2'i8) == i128(-999)
+
+  test "rounding carries across digits":
+    check toDuckDecimal(newDecimal("9.995"), 18'i8, 2'i8) == i128(1000)
+    check toDuckDecimal(newDecimal("-9.995"), 18'i8, 2'i8) == i128(-1000)
+    check toDuckDecimal(newDecimal("99.995"), 18'i8, 2'i8) == i128(10000)
+    check toDuckDecimal(newDecimal("0.995"), 18'i8, 2'i8) == i128(100)
+    check toDuckDecimal(newDecimal("999999999999999.995"), 18'i8, 2'i8) ==
+      i128("100000000000000000")
+
+  test "values wider than 64 bits use the Int128 path":
+    check toDuckDecimal(newDecimal("123456789012345678901234567890"),
+      38'i8, 0'i8) == i128("123456789012345678901234567890")
+    check toDuckDecimal(newDecimal("-123456789012345678901234567890"),
+      38'i8, 0'i8) == -i128("123456789012345678901234567890")
+    check toDuckDecimal(newDecimal("12345678901234567890.1234567890"),
+      38'i8, 10'i8) == i128("123456789012345678901234567890")
+    check toDuckDecimal(newDecimal("12345678901234567890.1234567890"),
+      38'i8, 8'i8) == i128("1234567890123456789012345679")
+    check toDuckDecimal(newDecimal("99999999999999999999999999999999999999"),
+      38'i8, 0'i8) == i128("99999999999999999999999999999999999999")
+    check toDuckDecimal(newDecimal("-99999999999999999999999999999999999999"),
+      38'i8, 0'i8) == -i128("99999999999999999999999999999999999999")
+    # Two-word coefficient rounded up across the word boundary.
+    check toDuckDecimal(newDecimal("99999999999999999999.995"), 38'i8, 2'i8) ==
+      i128("10000000000000000000000")
+
+  test "non-finite values encode as zero":
+    for s in ["NaN", "sNaN", "Inf", "-Inf"]:
+      check toDuckDecimal(newDecimal(s), 18'i8, 2'i8) == i128(0)
+      check toDuckDecimal(newDecimal(s), 38'i8, 0'i8) == i128(0)
+
+  test "positive and negative exponents scale by 10^exp":
+    check toDuckDecimal(newDecimal("1e3"), 18'i8, 0'i8) == i128(1000)
+    check toDuckDecimal(newDecimal("1e3"), 18'i8, 2'i8) == i128(100000)
+    check toDuckDecimal(newDecimal("1.5e2"), 18'i8, 0'i8) == i128(150)
+    check toDuckDecimal(newDecimal("-2.5e1"), 18'i8, 1'i8) == i128(-250)
+    check toDuckDecimal(newDecimal("5e-3"), 18'i8, 2'i8) == i128(1)
+    check toDuckDecimal(newDecimal("4.9e-3"), 18'i8, 2'i8) == i128(0)
+    check toDuckDecimal(newDecimal("1e-2"), 18'i8, 4'i8) == i128(100)
+    # Large positive exponent: the old string path mistook mpdecimal's
+    # scientific notation ("1E+30") for the digits 1, 3, 0 and returned 130.
+    check toDuckDecimal(newDecimal("1e30"), 38'i8, 0'i8) ==
+      i128("1000000000000000000000000000000")
+
 suite "codec values — ZonedTime from TIMETZ/TIMESTAMPTZ":
   type
     ZonedRow = object

@@ -752,24 +752,31 @@ template colDuckTypeOf*(T: typedesc): static DuckType =
 # ---------------------------------------------------------------------------
 
 template rawStringView(s: ptr duckdb_string_t): (pointer, int) =
-  if duckdb_string_is_inlined(s[]):
+  # DuckDB's `string_t::IsInlined()` is `GetSize() <= INLINE_LENGTH` (12):
+  # reading the length word is cheaper than the C API call
+  # (`duckdb_string_is_inlined`, duckdb common/types/string_type.hpp:77).
+  let length = int(cast[ptr uint32](s)[])
+  if length <= 12:
     let sinl = cast[ptr struct_duckdb_string_t_value_t_inlined_t](s)
-    (cast[pointer](addr sinl.inlined[0]), int(sinl.length))
+    (cast[pointer](addr sinl.inlined[0]), length)
   else:
     let sptr = cast[ptr struct_duckdb_string_t_value_t](s)
-    (cast[pointer](sptr.pointer.ptr_field), int(sptr.pointer.length))
+    (cast[pointer](sptr.pointer.ptr_field), length)
 
 template copyIntoString(dst: var string, src: pointer, ln: int) =
-  ## Fills `dst` with `ln` bytes from `src`. Uses Nim 2.4's raw string write API
-  ## (`beginStore`/`endStore`) when available: it is the supported way to write
-  ## into a string under `--strings:sso`, where `addr s[0]` is deprecated.
-  when declared(beginStore):
+  ## Fills `dst` with `ln` bytes from `src`. Under `--strings:sso` `addr s[0]`
+  ## is deprecated, so use Nim 2.4's `beginStore`/`endStore` write API there.
+  ## Otherwise allocate the exact payload with `newStringUninit` and write
+  ## through its data pointer: `beginStore` goes through the general
+  ## `setLengthStrV2Uninit` growth path and a `prepareMutation` check, which
+  ## cost ~2x the copy for a fresh string.
+  when defined(nimsso):
     let buf = beginStore(dst, ln)
     copyMem(buf, src, ln)
     endStore(dst)
   else:
-    dst = newString(ln)
-    copyMem(addr dst[0], src, ln)
+    dst = newStringUninit(ln)
+    copyMem(cast[pointer](dst.cstring), src, ln)
 
 proc decodeDuckString*(s: ptr duckdb_string_t): string {.inline.} =
   ## Decodes a DuckDB string slot, handling inline and external storage, into a
@@ -777,7 +784,14 @@ proc decodeDuckString*(s: ptr duckdb_string_t): string {.inline.} =
   let (src, ln) = rawStringView(s)
   if ln <= 0:
     return ""
-  copyIntoString(result, src, ln)
+  when declared(newStringUninit) and not defined(nimsso):
+    # One allocation and one copy, like `newString(len); copyMem` but without
+    # the zeroing; `beginStore` sets the length then runs the literal-mutation
+    # check on every cell.
+    result = newStringUninit(ln)
+    copyMem(addr result[0], src, ln)
+  else:
+    copyIntoString(result, src, ln)
 
 proc decodeDuckBlob*(s: ptr duckdb_string_t): seq[byte] {.inline.} =
   ## Decodes a DuckDB blob slot into a Nim `seq[byte]` (copies the bytes).
@@ -950,7 +964,13 @@ proc readAt*[kt: static DuckType](v: ptr Vector[kt], i: int): nimOf(kt) {.inline
   elif kt == DuckType.Bit:
     decodeDuckBit(addr cast[ptr UncheckedArray[duckdb_string_t]](v[].data)[i])
   elif kt in DuckStringKind:
-    decodeDuckString(addr cast[ptr UncheckedArray[duckdb_string_t]](v[].data)[i])
+    # Inline decodeDuckString here so the bytes are copied straight into
+    # `result`; going through a nested proc added a string move (eqsink call)
+    # per cell.
+    let (src, ln) = rawStringView(
+      addr cast[ptr UncheckedArray[duckdb_string_t]](v[].data)[i])
+    if ln > 0:
+      copyIntoString(result, src, ln)
   elif kt == DuckType.Bignum:
     decodeDuckBignum(addr cast[ptr UncheckedArray[duckdb_string_t]](v[].data)[i])
   elif kt in DuckBlobKind:
@@ -1023,6 +1043,62 @@ proc readCell*(cv: ColumnView, kt: static DuckType, i: int): nimOf(kt) {.inline.
 # Vector[kt] `[]=` — compile-time dispatch, zero-copy for primitives
 # ---------------------------------------------------------------------------
 
+proc utf8ValidAsciiFast(data: pointer, length: int): bool {.inline.} =
+  ## True when `data[0 ..< length]` is valid UTF-8. Pure ASCII is accepted by an
+  ## 8-byte-at-a-time high-bit mask — the same ASCII fast path as DuckDB's
+  ## `Utf8Proc::Analyze` (`third_party/utf8proc/utf8proc_wrapper.cpp:74-96`,
+  ## MIT license) — and any non-ASCII byte delegates the whole string to
+  ## DuckDB's own `duckdb_valid_utf8_check`, so the result is exactly DuckDB's.
+  let p = cast[ptr UncheckedArray[uint8]](data)
+  var i = 0
+  while i + 8 <= length:
+    var w: uint64
+    copyMem(cast[pointer](addr w), cast[pointer](addr p[i]), 8)
+    if (w and 0x8080808080808080'u64) != 0:
+      let err = duckdb_valid_utf8_check(cast[cstring](data), length.idx_t)
+      if err == nil:
+        return true
+      duckdb_destroy_error_data(addr err)
+      return false
+    i += 8
+  while i < length:
+    if (p[i] and 0x80'u8) != 0:
+      let err = duckdb_valid_utf8_check(cast[cstring](data), length.idx_t)
+      if err == nil:
+        return true
+      duckdb_destroy_error_data(addr err)
+      return false
+    inc i
+  true
+
+proc setValidatedString*[kt: static DuckType](
+    v: var Vector[kt], i: int, data: pointer, length: int) {.inline.} =
+  ## Writes a VARCHAR row with the C API's contract: validate UTF-8 (invalid
+  ## UTF-8 becomes NULL), then store.
+  ##
+  ## Short strings (up to 12 bytes) are written straight into the vector's
+  ## `duckdb_string_t` inline slot — the same layout DuckDB's `string_t`
+  ## constructor produces (`string_type.hpp:54-70`: length prefix, zeroed
+  ## 12-byte inline buffer). Longer strings go to the vector's string heap
+  ## through `duckdb_unsafe_vector_assign_string_element_len`, which skips the
+  ## C API's own (now redundant) validation and type check.
+  when kt == DuckType.Varchar:
+    if length > 0 and not utf8ValidAsciiFast(data, length):
+      v.setNull(i)
+      return
+    if length <= 12:
+      let slot = cast[ptr UncheckedArray[duckdb_string_t]](v.data)
+      slot[i].value.inlined.length = uint32(length)
+      let dst = addr slot[i].value.inlined.inlined[0]
+      zeroMem(dst, 12)
+      if length > 0:
+        copyMem(dst, data, length)
+    else:
+      duckdb_unsafe_vector_assign_string_element_len(v.vec, i.idx_t,
+        cast[cstring](data), length.idx_t)
+  else:
+    {.error: "setValidatedString only supports VARCHAR; got " & $kt.}
+
 proc `[]=`*[kt: static DuckType](v: var Vector[kt], i: int, val: nimOf(kt)) {.inline.} =
   ## Element write: zero-copy for primitives, string/blob handled in-line by the
   ## vector, decimal/enum via the width-aware encoders. Complex kinds raise a
@@ -1036,7 +1112,7 @@ proc `[]=`*[kt: static DuckType](v: var Vector[kt], i: int, val: nimOf(kt)) {.in
     let raw = encodeDuckBit(val)
     duckdb_vector_assign_string_element_len(v.vec, i.idx_t, raw.cstring, raw.len.idx_t)
   elif kt in DuckStringKind:
-    duckdb_vector_assign_string_element_len(v.vec, i.idx_t, val.cstring, val.len.idx_t)
+    setValidatedString(v, i, cast[pointer](val.cstring), val.len)
   elif kt in DuckBlobKind:
     duckdb_vector_assign_string_element_len(v.vec, i.idx_t,
       cast[cstring](if val.len > 0: cast[pointer](val[0].addr) else: nil),
@@ -1896,6 +1972,37 @@ proc getOrDefault*[ktKey, ktVal: static DuckType](
           return rv.vals[idx]
         return fallback
   return fallback
+
+template mapRowLen*[ktKey, ktVal: static DuckType](
+    mv: ptr MapView[ktKey, ktVal], row: int): int =
+  ## Number of entries in MAP row `row` of a bound view (0 for NULL rows),
+  ## reading the list entry straight from the view without copying it.
+  block:
+    let p = addr mv[].parent
+    if p[].validity.isNil or validAt(p[], row):
+      int(cast[ptr UncheckedArray[duckdb_list_entry]](p[].data)[row].length)
+    else:
+      0
+
+template eachMapEntry*[ktKey, ktVal: static DuckType](
+    mv: ptr MapView[ktKey, ktVal], row: int,
+    key, value, body: untyped) =
+  ## Runs `body` for every (key, value) entry of MAP row `row` of a bound
+  ## view, reading the key/value cells directly from their child vectors
+  ## (NULL cells become their defaults). No intermediate table and no copy of
+  ## the view are made; `key` and `value` are `nimOf(ktKey)`/`nimOf(ktVal)`.
+  block:
+    let p = addr mv[].parent
+    if p[].validity.isNil or validAt(p[], row):
+      let entry = cast[ptr UncheckedArray[duckdb_list_entry]](p[].data)[row]
+      let keys = addr mv[].keys
+      let vals = addr mv[].vals
+      let off = int(entry.offset)
+      for j in 0 ..< int(entry.length):
+        let idx = off + j
+        let key = readAt[ktKey](keys, idx)
+        let value = readAt[ktVal](vals, idx)
+        body
 
 proc borrowMap*[ktKey, ktVal: static DuckType](
     mv: MapView[ktKey, ktVal], i: int): MapRowView[ktKey, ktVal] {.inline.} =
