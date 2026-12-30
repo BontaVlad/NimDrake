@@ -162,6 +162,29 @@ proc scanBind(info: BindInfo) {.cdecl.} =
         return
       info.addResultColumn(col.name, col.ltype)
 
+    # Cardinality is the only planner hint the v1 C API lets a table function
+    # give. Without column statistics DuckDB plans this scan worse than a
+    # native table: no string compression before GROUP BY
+    # (`compressed_materialization.cpp:786-794` needs a max string length),
+    # generic `sum` instead of `sum_no_overflow`, and a group estimate of
+    # "every row distinct". Measured on TPC-H lineitem (300k rows, GROUP BY a
+    # 7-value VARCHAR): the missing stats cost 0.45 ms of a 6.2 ms query.
+    #
+    # Future (DuckDB >= 2.1, unstable): the v2 C API has a stats callback,
+    # `duckdb_v2_table_function_set_stats_callback` (duckdb_v2.h:20720),
+    # wired to `TableFunction::statistics_extended`
+    # (capi_v2_func_table.cpp:531-552, 778-779). There, per column,
+    # `duckdb_v2_stats_set_value` (duckdb_v2.h:9405) takes a struct such as
+    # {min, max, max_string_length, has_unicode, approx_unique, has_null}
+    # (parsed in string_stats.cpp:935-941, base_statistics.cpp:550). For a
+    # seq source this means one pass over the snapshot at bind; bounds must
+    # be exact or a superset, or query results are wrong. `sum_no_overflow`
+    # also needs an exact cardinality (sum.cpp:23-29). Blocker: the v2 API
+    # registers functions on v2 connections and has no bridge from v1
+    # `duckdb_connection` handles, so this needs a v2 port, not a patch here.
+    # DuckDB 2.0.1 has the callback but can only set nullness, which helps
+    # none of the three. Today's workaround is a Nim `enum` field (ENUM
+    # column, perfect-hash GROUP BY with no stats): see seq_source.nim.
     case entry.cardinality.kind
     of ckKnown:
       info.setCardinality(entry.cardinality.count, entry.cardinality.isExact)

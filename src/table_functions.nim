@@ -152,6 +152,8 @@ proc setBindData*[T: object](info: BindInfo, data: sink T) =
 
 proc setCardinality*(info: BindInfo, cardinality: int, isExact: bool) =
   ## Hints the planner about the result row count; `isExact` marks it precise.
+  # The only planner hint in the v1 C API; column statistics need the v2
+  # stats callback (DuckDB >= 2.1). Notes in table_scan.nim.
   duckdb_bind_set_cardinality(info.handle, cardinality.idx_t, isExact)
 
 proc setError*(info: BindInfo, msg: string) =

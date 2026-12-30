@@ -12,6 +12,15 @@
 ## over any of those (NULL when `none`). Nested `seq`, objects, tuples and
 ## `Table` fields are rejected at compile time; use a custom `TableSource` or
 ## a table function for those.
+##
+## Performance: a low-cardinality string field that you GROUP BY is much
+## faster as a Nim `enum` (labels declared in sorted order keep ORDER BY
+## output identical). It registers as an ENUM column stored as a small
+## integer, so DuckDB uses a perfect-hash GROUP BY without needing column
+## statistics, which a table source cannot supply through the v1 C API (see
+## table_scan.nim). Measured on 300k TPC-H lineitems grouped by `shipmode`:
+## 6.12 ms as `string`, 3.99 ms as `enum`. Trade-off: the
+## column's SQL type is ENUM, not VARCHAR.
 
 import std/[macros, options, tables, times]
 import nint128
