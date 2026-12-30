@@ -52,6 +52,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A CI benchmark gate (`.github/workflows/bench.yml`): on PRs touching
+  `src/**` or `benchmarks/**`, or labeled `perf`, it builds the PR and its
+  base with the same benchmark code, runs the light suite
+  (`benchmarks/scenarios/ci_suite.txt`) in interleaved rounds, and compares
+  each case's ratio to its floor. A case fails only after a 10-round
+  confirmation run; `perf-regression-accepted` downgrades a failure, and
+  `BENCH_MODE` starts as `report` for now. A nightly A/A run records the
+  noise. The scenario harness takes `--cases a,b,c` to run named cases, and
+  `just benchmark-ci` runs the gate locally.
 - `-d:nimdrakeStats` times each phase of a query on the calling thread:
   DuckDB preparing, executing and handing over result chunks, and NimDrake
   decoding them in typed fetch. `fetchStats()` returns the times and counts

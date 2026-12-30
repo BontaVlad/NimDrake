@@ -197,8 +197,9 @@ profile:
 nimcache/benchmarks/sc_fetch --case all_customer_nim -n 1000
 ```
 
-`--list` prints the cases, `--only <substring>` runs the matching cases under
-Criterion, and `--out <file>` writes their results as JSON.
+`--list` prints the cases, `--cases a,b,c` runs just those cases (exact
+names), `--only <substring>` runs the matching cases under Criterion, and
+`--out <file>` writes their results as JSON.
 
 The startup work (data copy, result checks) still runs first; see §6.2.
 
@@ -229,6 +230,7 @@ checks at startup that NimDrake and its floor return the same answer.
 | `just benchmark benchmarks/scenarios/sc_fetch.nim` | one file |
 | `just benchmark-compare <base dir> <cand dir> [threshold %]` | compares two result directories case by case; with a threshold, exits 1 on a slowdown larger than it with non-overlapping ranges |
 | `just benchmark-ab <file> <git ref> <rounds> <case>...` | builds the file twice, from the ref's `src/` and from the working tree's, with the same benchmark code, and runs them interleaved |
+| `just benchmark-ci [git ref] [rounds]` | runs the CI benchmark gate locally: the light suite against `src/` from the ref, with confirmation re-run |
 
 Compare runs with care. Two runs made at different times drift by a few
 percent even on a quiet machine: in one comparison, floors that run no
@@ -236,6 +238,47 @@ NimDrake code moved 2-5% with non-overlapping 3-round ranges. For an effect
 under about 10%, use `just benchmark-ab` with 5 or more rounds, and back the
 timing with a counter (`perf stat` instructions or cycles, §6.1) before
 calling it real.
+
+### 5.5 CI benchmark gate
+
+`.github/workflows/bench.yml` compares a PR's `src/` with its base in one job.
+`benchmarks/scenarios/ci.sh` builds both trees with the working tree's
+benchmark code for the scenario files in `benchmarks/scenarios/ci_suite.txt`,
+runs their cases and floors in 7 interleaved rounds, and writes one JSON per
+side, file and round. `ci_compare.py` computes for each case the change
+`(head/floor)/(base/floor)` (median over rounds, 95% bootstrap CI), the raw
+head/base ratio and the floor drift.
+
+A case is a FAIL candidate when the median is at least +15%, the per-round
+normalized ranges of head and base do not overlap, and the CI lower bound is
+above +10%. A median of +5% or more is a WARN, -5% or less an IMPROVED. A
+case is INCONCLUSIVE (never a failure) when the median of the harness's own
+CI% exceeds 5% for the case or its floor on either side. Candidates are
+re-run for 10 confirmation rounds, and a case fails only when both runs
+agree.
+
+The workflow runs on pull requests touching `src/**` or `benchmarks/**`, or
+with the `perf` label (adding `perf` triggers it even if the PR touches
+neither); nightly at 03:17 UTC as an A/A run of main against itself, which
+records the runner noise and false-failure rate; and by `workflow_dispatch`
+with `base` and `rounds` inputs. It uses DuckDB 2.0.1 release only (ratios
+differ between builds, and a 2.x TPC-H file cannot be read by 1.5.x) and
+caches the TPC-H SF 0.1 file by DuckDB version.
+
+The job summary shows one row per case: `case`, `floor`, base and head times,
+`head/base` without floor normalization, normalized change with its CI,
+floor drift and verdict, followed by any skipped files. Results are uploaded
+as an artifact kept for 30 days.
+
+`BENCH_MODE` is `report` for now: findings are reported but do not fail the
+job. Switch it to `gate` after about two weeks of nightly A/A and PR data
+show the noise level. A PR labeled `perf-regression-accepted` is downgraded
+to report mode; the label is read when the decision step runs, so adding the
+label and re-running the job is enough.
+
+Run the same gate locally with `just benchmark-ci main 7`;
+`BENCH_MODE=gate` fails on a confirmed regression and `BENCH_SUITE=<file>`
+selects another suite file.
 
 ## 6. Workflow
 
