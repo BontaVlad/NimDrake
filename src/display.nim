@@ -293,7 +293,7 @@ proc escapeJsonBytes(result: var string, src: pointer, n: int) {.inline.} =
 proc writeJsonEscapedString(result: var string, s: string) =
   result.add '"'
   if s.len > 0:
-    escapeJsonBytes(result, cast[pointer](s.readRawData()), s.len)
+    escapeJsonBytes(result, cast[pointer](unsafeAddr s[0]), s.len)
   result.add '"'
 
 proc addJsonUInt(result: var string, v: uint64) =
