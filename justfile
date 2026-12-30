@@ -109,42 +109,82 @@ test cores="1" features="" durations="":
     fi
     exit $FAILED
 
-# Run release Criterion benchmarks. Set `output` to a result directory.
-# Examples: `just benchmark`, `just benchmark benchmarks/bench_map.nim`,
-# `just benchmark benchmarks/bench_map.nim benchmarks/results/baseline`.
-benchmark target="" output="":
+# Run the scenario benchmarks (benchmarks/scenarios/sc_*.nim) in release mode,
+# then rank every NimDrake case by its ratio to the floor it is paired with
+# (raw C API, plain SQL or DuckDB built-in; see rank.py). Rounds interleave the
+# files, so drift spreads over all cases; 3 rounds give a usable median.
+# Examples: `just benchmark`, `just benchmark benchmarks/scenarios/sc_fetch.nim`,
+# `just benchmark "" 3 benchmarks/results/baseline`.
+benchmark target="" rounds="1" output="":
     #!/usr/bin/env bash
     set -euo pipefail
-
-    root="{{bench_root}}"
+    dir="{{bench_root}}/scenarios"
     out="{{output}}"
-    [[ -n "$out" ]] || out="$root/results/$(date +%Y%m%d_%H%M%S)"
+    [[ -n "$out" ]] || out="{{bench_root}}/results/$(date +%Y%m%d_%H%M%S)"
     mkdir -p "$out" "{{bench_out}}"
-
     target="{{target}}"
     files=()
     if [[ -z "$target" ]]; then
-        for file in "$root"/bench_*.nim; do [[ -f "$file" ]] && files+=("$file"); done
+        for file in "$dir"/sc_*.nim; do [[ -f "$file" ]] && files+=("$file"); done
     elif [[ -f "$target" ]]; then
         files=("$target")
-    elif [[ -d "$target" ]]; then
-        for file in "$target"/bench_*.nim; do [[ -f "$file" ]] && files+=("$file"); done
     else
         printf 'benchmark target not found: %s\n' "$target" >&2
         exit 2
     fi
-    [[ ${#files[@]} -gt 0 ]] || { printf 'no benchmark files found\n' >&2; exit 2; }
-
+    [[ ${#files[@]} -gt 0 ]] || { printf 'no scenario files found\n' >&2; exit 2; }
     for file in "${files[@]}"; do
-        [[ "$file" == "$root/bench_arrow.nim" ]] && continue
         name="$(basename "$file" .nim)"
-        binary="{{bench_out}}/$name"
-        echo "==> $file"
+        echo "==> build $file"
         nim c --verbosity:0 --hints:off -d:release --opt:speed --mm:orc \
-            -o:"$binary" "$file"
-        NIMDRAKE_BENCH_OUTPUT="$out/$name.json" "$binary"
+            -o:"{{bench_out}}/$name" "$file"
     done
+    for r in $(seq 1 "{{rounds}}"); do
+        for file in "${files[@]}"; do
+            name="$(basename "$file" .nim)"
+            echo "==> round $r: $name"
+            "{{bench_out}}/$name" --out "$out/$name.r$r.json"
+        done
+    done
+    python3 "$dir/rank.py" "$out" | tee "$out/ranking.md"
     echo "Benchmark results: $out"
+
+# Compare two `just benchmark` result directories case by case. With a
+# threshold > 0 (percent), fail when a NimDrake case got slower by more than
+# that with non-overlapping ranges. Runs made at different times drift by a
+# few percent; use benchmark-ab for small effects.
+benchmark-compare baseline candidate threshold="0":
+    python3 "{{bench_root}}/scenarios/compare.py" "{{baseline}}" "{{candidate}}" "{{threshold}}"
+
+# A/B the working tree's src/ against a git ref's (e.g. main) on chosen
+# cases of one scenario file: same benchmark code, interleaved rounds.
+# Example: `just benchmark-ab benchmarks/scenarios/sc_udf.nim main 5 agg_nim agg_builtin`.
+benchmark-ab file base rounds +cases:
+    benchmarks/scenarios/ab.sh "{{file}}" "{{base}}" "{{rounds}}" "{{bench_out}}/ab" {{cases}}
+
+# Record one heaptrack profile of a scenario case run `iterations` times.
+# Example: `just benchmark-heaptrack benchmarks/scenarios/sc_fetch.nim all_customer_nim 100`.
+benchmark-heaptrack target case iterations="100":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    command -v heaptrack >/dev/null || { echo "heaptrack is required" >&2; exit 127; }
+    command -v heaptrack_print >/dev/null || { echo "heaptrack_print is required" >&2; exit 127; }
+    file="{{target}}"
+    [[ -f "$file" ]] || { echo "benchmark file not found: $file" >&2; exit 2; }
+    mkdir -p "{{bench_out}}" "{{profile_out}}"
+    name="$(basename "$file" .nim)"
+    binary="{{bench_out}}/$name-heaptrack"
+    nim c --verbosity:0 --hints:off -d:release --opt:speed --mm:orc -d:useMalloc \
+        --debuginfo:on --passC:-g --passC:-fno-omit-frame-pointer \
+        --passL:-g -o:"$binary" "$file"
+    base="{{profile_out}}/${name}-{{case}}-$(date +%Y%m%d_%H%M%S)"
+    heaptrack --record-only -o "$base" "$binary" --case "{{case}}" -n "{{iterations}}"
+    trace=""
+    for candidate in "$base"*.zst "$base"*.gz; do [[ -f "$candidate" ]] && trace="$candidate"; done
+    [[ -n "$trace" ]] || { echo "heaptrack trace not found for $base" >&2; exit 1; }
+    heaptrack_print --print-allocators --print-peaks --print-temporary --print-leaks \
+        -f "$trace" | tee "$trace.txt"
+    echo "Heaptrack trace: $trace"
 
 # narrow checkout mounted into the Docker tests (empty: narrow from Nimble).
 narrow_dir := justfile_directory() / ".." / "narrow"
@@ -177,54 +217,10 @@ docker-matrix *args="":
     if (( ${#failed[@]} )); then echo "FAILED (duckdb:arrow): ${failed[*]}" >&2; exit 1; fi
     echo "all passed (duckdb:arrow): {{docker_pairs}}"
 
-# Run the optional Narrow/Arrow benchmark with the Arrow feature enabled.
-benchmark-arrow target="benchmarks/bench_arrow.nim" output="":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    file="{{target}}"
-    [[ -f "$file" ]] || { echo "benchmark file not found: $file" >&2; exit 2; }
-    out="{{output}}"
-    [[ -n "$out" ]] || out="{{bench_root}}/results/arrow-$(date +%Y%m%d_%H%M%S)"
-    mkdir -p "$out" "{{bench_out}}"
-    name="$(basename "$file" .nim)"
-    binary="{{bench_out}}/$name"
-    nim c --verbosity:0 --hints:off -d:release --opt:speed --mm:orc \
-        -d:features.nimdrake.arrow -o:"$binary" "$file"
-    NIMDRAKE_BENCH_OUTPUT="$out/$name.json" "$binary"
-
-# Compare matching Criterion JSON files or two JSON files.
-benchmark-compare baseline candidate threshold="0":
-    python3 "{{bench_root}}/compare.py" "{{baseline}}" "{{candidate}}" --threshold "{{threshold}}"
-
-# Record one deterministic heaptrack profile. `target` is a benchmark file.
-# Example: `just benchmark-heaptrack benchmarks/bench_map.nim borrowed_lookup 100`.
-benchmark-heaptrack target case iterations="100":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    command -v heaptrack >/dev/null || { echo "heaptrack is required" >&2; exit 127; }
-    command -v heaptrack_print >/dev/null || { echo "heaptrack_print is required" >&2; exit 127; }
-    file="{{target}}"
-    [[ -f "$file" ]] || { echo "benchmark file not found: $file" >&2; exit 2; }
-    mkdir -p "{{bench_out}}" "{{profile_out}}"
-    name="$(basename "$file" .nim)"
-    binary="{{bench_out}}/$name"
-    nim c --verbosity:0 --hints:off -d:release --opt:speed --mm:orc -d:useMalloc \
-        --debuginfo:on --passC:-g --passC:-fno-omit-frame-pointer \
-        --passL:-g -o:"$binary" "$file"
-    base="{{profile_out}}/${name}-{{case}}-$(date +%Y%m%d_%H%M%S)"
-    heaptrack --record-only -o "$base" "$binary" --profile-case "{{case}}" --iterations "{{iterations}}"
-    trace=""
-    for candidate in "$base"*.zst "$base"*.gz; do [[ -f "$candidate" ]] && trace="$candidate"; done
-    [[ -n "$trace" ]] || { echo "heaptrack trace not found for $base" >&2; exit 1; }
-    heaptrack_print --print-allocators --print-peaks --print-temporary --print-leaks \
-        -f "$trace" | tee "$trace.txt"
-    python3 "{{bench_root}}/heaptrack_summary.py" "$trace.txt" --output "$trace.json"
-    echo "Heaptrack trace: $trace"
-
-# Record a samply CPU profile of one Criterion benchmark or unittest2 test run.
-# `target` is a benchmark or test file; optional `pattern` is the unittest2
-# test-name glob passed to the binary as a single argument.
-# Example: `just samply benchmarks/bench_map.nim`,
+# Record a samply CPU profile of one scenario benchmark or unittest2 test run.
+# `target` is a benchmark or test file; optional `pattern` is passed to the
+# binary as a single argument (a unittest2 test-name glob).
+# Example: `just samply benchmarks/scenarios/sc_fetch.nim`,
 # `just samply tests/test_dsl_complex.nim "samply workload*"`.
 samply target pattern="":
     #!/usr/bin/env bash
@@ -254,35 +250,6 @@ samply target pattern="":
         "$samply_bin" record -o "$output" -- "$binary"
     fi
     echo "Samply profile: $output"
-
-# Count selected DuckDB FFI calls for one deterministic profile case.
-benchmark-ffi target case iterations="100":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    command -v cc >/dev/null || { echo "a C compiler is required" >&2; exit 127; }
-    file="{{target}}"
-    [[ -f "$file" ]] || { echo "benchmark file not found: $file" >&2; exit 2; }
-    mkdir -p "{{bench_out}}" "{{profile_out}}"
-    cc -shared -fPIC -O2 -Wall -Wextra -o "{{bench_out}}/ffi_counter.so" \
-        "{{bench_root}}/ffi_counter.c" -ldl
-    name="$(basename "$file" .nim)"
-    binary="{{bench_out}}/$name"
-    nim c --verbosity:0 --hints:off -d:release --opt:speed --mm:orc \
-        -o:"$binary" "$file"
-    output="{{profile_out}}/${name}-{{case}}-$(date +%Y%m%d_%H%M%S).json"
-    LD_PRELOAD="$(pwd)/{{bench_out}}/ffi_counter.so" \
-    NIMDRAKE_FFI_OUTPUT="$output" \
-        "$binary" --profile-case "{{case}}" --iterations "{{iterations}}"
-    python3 -m json.tool "$output"
-
-# Profile every benchmark case with perf, Heaptrack, the FFI counter, and Samply.
-# The command writes summary.json and ACTIVITY_REPORT.md to a timestamped directory.
-benchmark-profile-suite output="":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    args=()
-    [[ -n "{{output}}" ]] && args+=(--output "{{output}}")
-    python3 "{{bench_root}}/profile_suite.py" "${args[@]}"
 
 # Regenerate FFI bindings from duckdb.h via Futhark.
 generate:

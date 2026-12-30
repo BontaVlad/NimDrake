@@ -13,7 +13,6 @@ benchmarks/benchmark_vector
 benchmarks/heaptrack.nim.1.gz
 benchmarks/nim-heaptrack/
 benchmarks/results/
-benchmarks/ffi_counter.so
 profiles/
 marker-*.txt
 nimble/
