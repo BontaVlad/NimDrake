@@ -252,8 +252,11 @@ head/base ratio and the floor drift.
 A case is a FAIL candidate when the median is at least +15%, the per-round
 normalized ranges of head and base do not overlap, and the CI lower bound is
 above +10%. A median of +5% or more is a WARN, -5% or less an IMPROVED. A
-case is INCONCLUSIVE (never a failure) when the median of the harness's own
-CI% exceeds 5% for the case or its floor on either side. Candidates are
+case is noisy when the median of the harness's own CI% exceeds 5% for the
+case or its floor on either side: it is reported INCONCLUSIVE, and is a FAIL
+candidate only at a doubled bar (median at least +30%, CI lower bound above
++20%, disjoint ranges), so a large regression in a noisy case still fails.
+Candidates are
 re-run for 10 confirmation rounds, and a case fails only when both runs
 agree.
 

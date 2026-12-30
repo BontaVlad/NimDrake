@@ -21,7 +21,11 @@ Verdicts:
     IMPROVED        median <= 0.95
     OK              otherwise
     INCONCLUSIVE    the median of the harness's own CI% is > 5% for the case
-                    or its floor on either side (never fails)
+                    or its floor on either side, and the change is below the
+                    noisy-case FAIL bar
+A noisy case (harness CI% > 5%) is still a FAIL candidate when the change is
+large: median >= 1.30, disjoint ranges and CI lower bound > 1.20. Otherwise
+noisy cases would never be gated, however slow they got.
 
 --confirm-out writes the FAIL candidates in the suite file format, for a
 confirmation re-run. --confirmed <dir> applies the final rule: a case fails
@@ -47,6 +51,9 @@ FAIL_CI_LOWER = 1.10
 WARN_MEDIAN = 1.05
 IMPROVE_MEDIAN = 0.95
 MAX_HARNESS_CI_PCT = 5.0
+# FAIL bar for cases whose harness CI% exceeds MAX_HARNESS_CI_PCT.
+NOISY_FAIL_MEDIAN = 1.30
+NOISY_FAIL_CI_LOWER = 1.20
 
 
 class GateError(Exception):
@@ -205,10 +212,13 @@ def analyze_entry(entry, runs_dir):
                    max(base_norms) < min(head_norms))
     max_noise = max(statistics.median(v) for v in ci_medians.values())
 
-    if max_noise > MAX_HARNESS_CI_PCT:
-        verdict = "INCONCLUSIVE"
-    elif median_ratio >= FAIL_MEDIAN and not overlap and ci_low > FAIL_CI_LOWER:
+    noisy = max_noise > MAX_HARNESS_CI_PCT
+    fail_median = NOISY_FAIL_MEDIAN if noisy else FAIL_MEDIAN
+    fail_ci_lower = NOISY_FAIL_CI_LOWER if noisy else FAIL_CI_LOWER
+    if median_ratio >= fail_median and not overlap and ci_low > fail_ci_lower:
         verdict = "FAIL"
+    elif noisy:
+        verdict = "INCONCLUSIVE"
     elif median_ratio >= WARN_MEDIAN:
         verdict = "WARN"
     elif median_ratio <= IMPROVE_MEDIAN:
@@ -251,7 +261,9 @@ def render_summary(results, skipped, skipped_confirm, args, confirm_results,
         f"normalized ranges, CI lower > {FAIL_CI_LOWER:.2f}. "
         f"WARN: median >= {WARN_MEDIAN:.2f}. "
         f"IMPROVED: median <= {IMPROVE_MEDIAN:.2f}. "
-        f"INCONCLUSIVE: harness CI% median > {MAX_HARNESS_CI_PCT:g}%.")
+        f"INCONCLUSIVE: harness CI% median > {MAX_HARNESS_CI_PCT:g}%; such "
+        f"a case is a FAIL candidate only at median >= {NOISY_FAIL_MEDIAN:.2f} "
+        f"and CI lower > {NOISY_FAIL_CI_LOWER:.2f}.")
     lines.append("")
     lines.append("| case | floor | base ms | head ms | head/base | "
                  "normalized change [95% CI] | floor drift | verdict |")
